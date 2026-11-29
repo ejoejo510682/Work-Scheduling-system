@@ -19,6 +19,8 @@ const STEEL_SOFT = "#5C7880";
 const STEEL_TINT = "#EEF2F1";
 const AMBER = "#B96A28";
 const LINE = "#D9D3C4";
+const OFF = "#B42318";
+const OFF_TINT = "#FDE4E1";
 
 const SERIF = '"Noto Serif TC", "PMingLiU", "MingLiU", serif';
 const SANS = '"Microsoft JhengHei", "PingFang TC", "Noto Sans TC", "Segoe UI", sans-serif';
@@ -120,20 +122,26 @@ export default async function HourSchedulePrintPage({ searchParams }: { searchPa
                   {days.map((date) => {
                     const mine = segments.filter((g) => g.date === date && g.pt_id === person.id);
                     const hours = mine.reduce((sum, g) => sum + (toMin(g.end) - toMin(g.start)) / 60, 0);
+                    // 沒排班的那天整格塗色寫「休」，發到群組一眼看得出誰休假（2026-11-29 Cynthia）
+                    if (mine.length === 0) {
+                      return (
+                        <td
+                          key={date}
+                          className="border px-2 py-1 text-center align-middle text-base font-bold print:text-sm"
+                          style={{ backgroundColor: OFF_TINT, borderColor: LINE, color: OFF }}
+                        >
+                          休
+                        </td>
+                      );
+                    }
                     return (
                       <td key={date} className="border px-2 py-1 align-top whitespace-nowrap" style={{ backgroundColor: rowBg, borderColor: LINE, color: INK }}>
-                        {mine.length === 0 ? (
-                          <span style={{ color: LINE }}>－</span>
-                        ) : (
-                          <>
-                            {dayLines(mine).map((l) => (
-                              <div key={l.start}>
-                                {showTime(l.start)}-{showTime(l.end)} {positionName.get(l.position_id)}
-                              </div>
-                            ))}
-                            <div style={{ color: MUTED, fontSize: "0.9em" }}>共 {hours} 小時</div>
-                          </>
-                        )}
+                        {dayLines(mine).map((l) => (
+                          <div key={l.start}>
+                            {showTime(l.start)}-{showTime(l.end)} {positionName.get(l.position_id)}
+                          </div>
+                        ))}
+                        <div style={{ color: MUTED, fontSize: "0.9em" }}>共 {hours} 小時</div>
                       </td>
                     );
                   })}

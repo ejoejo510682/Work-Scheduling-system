@@ -38,6 +38,7 @@ export async function loadHourScheduleInput(supabase: SupabaseClient, monday: st
     taskRequests: (requests.data ?? []).map((r) => ({
       date: r.date,
       slot: r.slot,
+      headcount: r.headcount,
       position_name: oldName.get(r.position_id),
       pt_ids: ((r.task_request_staff as { pt_id: string }[] | null) ?? []).map((x) => x.pt_id),
     })),
