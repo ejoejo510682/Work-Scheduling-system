@@ -50,6 +50,21 @@ export default async function HourSchedulePrintPage({ searchParams }: { searchPa
   const [input, people] = await Promise.all([loadHourScheduleInput(supabase, monday), getCachedActivePt()]);
   const { segments } = generateHourSchedule(input) as { segments: Segment[] };
   const positionName = new Map(input.positions.map((p) => [p.id, p.name]));
+  const level = new Map(input.abilities.map((a) => [`${a.pt_id}|${a.position_id}`, a.level]));
+  const staffName = new Map(input.staff.map((s) => [s.id, s.name]));
+  const learners = new Set(input.staff.filter((s) => s.learning_days_per_week).map((s) => s.id));
+  // 新人（有設每週學習天數）做二級的崗位時，標出跟哪位三級老手學：同一天同崗位、時間重疊最多的三級（2026-11-29 Cynthia）
+  const mentorOf = (ptId: string, date: string, line: { start: string; end: string; position_id: string }) => {
+    if (!learners.has(ptId) || level.get(`${ptId}|${line.position_id}`) !== 2) return null;
+    const overlap = new Map<string, number>();
+    for (const g of segments) {
+      if (g.date !== date || g.position_id !== line.position_id || g.pt_id === ptId || level.get(`${g.pt_id}|${g.position_id}`) !== 3) continue;
+      const minutes = Math.min(toMin(g.end), toMin(line.end)) - Math.max(toMin(g.start), toMin(line.start));
+      if (minutes > 0) overlap.set(g.pt_id, (overlap.get(g.pt_id) ?? 0) + minutes);
+    }
+    const best = [...overlap].sort((a, b) => b[1] - a[1])[0];
+    return best ? staffName.get(best[0]) : null;
+  };
 
   return (
     <div style={{ colorScheme: "light", fontFamily: SANS, color: INK }}>
@@ -136,11 +151,15 @@ export default async function HourSchedulePrintPage({ searchParams }: { searchPa
                     }
                     return (
                       <td key={date} className="border px-2 py-1 align-top whitespace-nowrap" style={{ backgroundColor: rowBg, borderColor: LINE, color: INK }}>
-                        {dayLines(mine).map((l) => (
-                          <div key={l.start}>
-                            {showTime(l.start)}-{showTime(l.end)} {positionName.get(l.position_id)}
-                          </div>
-                        ))}
+                        {dayLines(mine).map((l) => {
+                          const mentor = mentorOf(person.id, date, l);
+                          return (
+                            <div key={l.start}>
+                              {showTime(l.start)}-{showTime(l.end)} {positionName.get(l.position_id)}
+                              {mentor && <span style={{ color: MUTED }}>（跟{mentor}學）</span>}
+                            </div>
+                          );
+                        })}
                         <div style={{ color: MUTED, fontSize: "0.9em" }}>共 {hours} 小時</div>
                       </td>
                     );

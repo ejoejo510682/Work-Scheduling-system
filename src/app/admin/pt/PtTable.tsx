@@ -30,6 +30,8 @@ type Pt = {
   schedule_order: ScheduleOrder;
   main_position_ids: string[];
   weekly_max_hours: number;
+  learning_days_per_week: number | null;
+  learning_hours: number | null;
 };
 
 type ScheduleOrder = "優先" | "一般" | "最後";
@@ -223,6 +225,7 @@ export function PtTable({
               <th className="px-3 py-2">排班順序</th>
               <th className="px-3 py-2 whitespace-nowrap">主要崗位（新版）</th>
               <th className="px-3 py-2 whitespace-nowrap">每週最多時數（新版）</th>
+              <th className="px-3 py-2 whitespace-nowrap">新人學習（新版）</th>
               <th className="px-3 py-2">平日自動排班</th>
               <th className="px-3 py-2">平日正職印單</th>
               <th className="px-3 py-2">出貨優先日不支援出貨</th>
@@ -408,6 +411,63 @@ export function PtTable({
                     )}
                   </td>
                   <td className="px-3 py-2">
+                    {pt.employment_type === "PT" ? (
+                      <div className="flex items-center gap-1 whitespace-nowrap">
+                        <select
+                          value={pt.learning_days_per_week ?? ""}
+                          disabled={busy}
+                          onChange={(e) =>
+                            updatePt(
+                              pt,
+                              e.target.value
+                                ? { learning_days_per_week: Number(e.target.value), learning_hours: pt.learning_hours ?? 1 }
+                                : { learning_days_per_week: null, learning_hours: null },
+                            )
+                          }
+                          aria-label={`${pt.name}新人每週學習天數`}
+                          className={selectClass}
+                        >
+                          <option value="">不是新人</option>
+                          {[1, 2, 3, 4, 5].map((n) => (
+                            <option key={n} value={n}>
+                              每週 {n} 天
+                            </option>
+                          ))}
+                        </select>
+                        {pt.learning_days_per_week && (
+                          <>
+                            <span className="text-zinc-500">每次</span>
+                            <input
+                              key={pt.learning_hours ?? ""}
+                              type="number"
+                              min={0.5}
+                              max={6}
+                              step={0.5}
+                              inputMode="decimal"
+                              defaultValue={pt.learning_hours ?? 1}
+                              disabled={busy}
+                              onBlur={(e) => {
+                                const hours = Number(e.target.value);
+                                if (hours === Number(pt.learning_hours)) return;
+                                if (!Number.isFinite(hours) || hours <= 0 || hours > 6 || (hours * 2) % 1 !== 0) {
+                                  alert("每次學習時數要在 0.5～6 小時之間、以 0.5 小時為單位");
+                                  e.target.value = String(pt.learning_hours ?? 1);
+                                  return;
+                                }
+                                updatePt(pt, { learning_hours: hours });
+                              }}
+                              aria-label={`${pt.name}新人每次學習時數`}
+                              className={`${selectClass} w-16`}
+                            />
+                            <span className="text-zinc-500">小時</span>
+                          </>
+                        )}
+                      </div>
+                    ) : (
+                      <span className="text-zinc-400">—</span>
+                    )}
+                  </td>
+                  <td className="px-3 py-2">
                     <input
                       type="checkbox"
                       checked={pt.auto_schedule_weekdays}
@@ -501,6 +561,12 @@ export function PtTable({
           <dt className="inline font-medium text-zinc-900 dark:text-zinc-50">排班順序：</dt>
           <dd className="inline">
             挑人時「優先」的先排、「最後才排」的最後排；人多要砍班時「最後才排」的先休，缺人時還是會排他。同一組裡，排序後面的人時數（半天數）不會比前面的人多；前面的人不會做那些崗位、換了會缺人時照排，週排班表會提醒。每週最多幾天在「可上班範圍登記」設定。
+          </dd>
+        </div>
+        <div>
+          <dt className="inline font-medium text-zinc-900 dark:text-zinc-50">新人學習（新版）：</dt>
+          <dd className="inline">
+            新人在能力等級把要學的新版崗位設二級，這裡選每週學幾天、每次學幾小時。新版排班在學習日把他排在當天做這個崗位的三級老手旁邊，同一段時間跟著做；學習時數另外加在崗位上限上面，不會佔掉崗位的時數。新人只排學習和本週任務（例如處理批發訂單），不排一般的班；排不滿天數時試排頁會提醒。
           </dd>
         </div>
         <div>

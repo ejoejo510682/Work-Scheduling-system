@@ -257,6 +257,8 @@ function scheduleOnce(input) {
     }
   }
 
+  // 新人（有設每週學習幾天）：只排學習和任務
+  const learners = staff.filter((s) => !isFullTime(s) && s.learning_days_per_week > 0);
   const driver = driverPos ? staff.find((s) => mains(s).includes(driverPos.id) && !isFullTime(s)) : null;
   const driverFirst = !!driver && mains(driver).some((id) => id !== driverPos.id && level(driver.id, id) === 3);
   const fullTimeWorks = (s, date) => {
@@ -418,9 +420,9 @@ function scheduleOnce(input) {
 
     // ── 4、5. PT 照排班順序，車趟的人（平日）最後
     const pts = staff
-      .filter((s) => !isFullTime(s) && !onLeave(s, date))
+      .filter((s) => !isFullTime(s) && !onLeave(s, date) && !learners.includes(s))
       .filter((s) => (date === saturday ? s.can_work_saturday : s.auto_schedule_weekdays !== false))
-      .filter((s) => cell(date, s.id).size > 0 || openDates.filter((d) => d !== date && grid.get(`${d}|${s.id}`)?.size).length < PT_MAX_DAYS)
+      .filter((s) => cell(date, s.id).size > 0 || workDays(s, date) < PT_MAX_DAYS)
       .sort((a, b) => {
         if (date !== saturday && (a.id === driver?.id || b.id === driver?.id)) return (a.id === driver?.id) === driverFirst ? -1 : 1;
         if (date === saturday) return saturdayRank(a) - saturdayRank(b);
@@ -446,6 +448,8 @@ function scheduleOnce(input) {
       for (const [b, posId] of shift) if (!cell(date, s.id).has(b)) assign(s, date, b, posId);
       return true;
     };
+    // 有任務的人不重排（重排會把任務拿掉）
+    const hasTask = (x) => [...cell(date, x.id).values()].some((id) => posById.get(id)?.included_in_auto_schedule === false);
     const skipped = pts.filter((s) => !placeShift(s, false));
     for (const s of skipped) placeShift(s, true);
 
@@ -563,8 +567,6 @@ function scheduleOnce(input) {
         const bs = [...cell(date, x.id).keys()];
         return bs.length === 0 || bs.every((b) => isMorning(b) === isMorning(bs[0]));
       };
-      // 有任務的人不重排（重排會把任務拿掉）
-      const hasTask = (x) => [...cell(date, x.id).values()].some((id) => posById.get(id)?.included_in_auto_schedule === false);
       const idle = pts.filter((x) => x.id !== driver?.id && halfDay(x) && !hasTask(x) && [...win(p.id, date)].some((b) => cell(date, x.id).get(b) === p.id || canDo(x, p.id, date, b)));
       const donors = pts
         .filter((y) => y.id !== driver?.id && cell(date, y.id).size > 0 && !halfDay(y) && !hasTask(y))
@@ -622,6 +624,32 @@ function scheduleOnce(input) {
         if (shortBlocks(date) >= before) restoreDay(date, snap);
       }
     }
+
+    // ── 5f. 學習：新人這週還沒學滿、今天又沒上班時，跟當天做他要學的崗位（他二級的崗位）的三級老手同一段時間，做「每次學習幾小時」。
+    // 學習時數是 Cynthia 自己填的，另外加在崗位上限上面，不佔崗位時數（箱出貨一天 3 小時老手就做滿，2026-11-29 Cynthia）
+    for (const x of learners.filter((t) => !onLeave(t, date) && cell(date, t.id).size === 0 && workDays(t, date) < maxDays(t))) {
+      const need = Math.round((x.learning_hours || 1) * 2);
+      const xAvail = new Set(availableBlocks(x, date));
+      let placed = false;
+      for (const p of positions.filter((q) => q.included_in_auto_schedule !== false && level(x.id, q.id) === 2)) {
+        for (const m of staff.filter((y) => level(y.id, p.id) === 3)) {
+          const mine = [...cell(date, m.id)].filter(([, id]) => id === p.id).map(([b]) => b).sort((a, b) => a - b);
+          for (let i = 0; i + need <= mine.length && !placed; i++) {
+            const bs = mine.slice(i, i + need);
+            const together = bs.every((b, j) => j === 0 || b - bs[j - 1] === BLOCK || (bs[j - 1] + BLOCK === LUNCH_START && b === AFTERNOON_BLOCKS[0]));
+            if (!together || !lunchOk(bs) || !bs.every((b) => xAvail.has(b) && canDo(x, p.id, date, b, { ignoreRemaining: true }))) continue;
+            for (const b of bs) {
+              assign(x, date, b, p.id);
+              remaining.set(`${date}|${p.id}`, remaining.get(`${date}|${p.id}`) + 1);
+            }
+            placed = true;
+          }
+          if (placed) break;
+        }
+        if (placed) break;
+      }
+    }
+    extendPts();
 
     smoothHandoffs(date);
   }
@@ -709,6 +737,15 @@ function scheduleOnce(input) {
   // 有人 9 點、有人 10 點、有人下午，2026-11-27 Cynthia 決議），最後越早開始越好
   // 每週時數不夠排滿每一天的人（例如只有李睿懷會箱出貨），整週調整時可以讓他每天少排一點、多上幾天，
   // 每天不一定一樣長（2026-11-28 Cynthia）
+  // 新人有設「每週學習幾天」就只排那幾天（2026-11-29 Cynthia）
+  function maxDays(s) {
+    return Math.min(PT_MAX_DAYS, s.learning_days_per_week || PT_MAX_DAYS);
+  }
+  // 這週別天已經上班幾天
+  function workDays(s, date) {
+    return openDates.filter((d) => d !== date && grid.get(`${d}|${s.id}`)?.size).length;
+  }
+
   function dayMaxBlocks(s) {
     if (!extraOff.has(`${s.id}|shorten`)) return PT_MAX_BLOCKS;
     const days = openDates.filter((d) => !onLeave(s, d) && availableBlocks(s, d).length > 0).length;
@@ -824,7 +861,12 @@ function scheduleOnce(input) {
     }
   }
   // 車趟的人天天上班，不跟其他 PT 比
-  const ptHours = staff.filter((s) => !isFullTime(s) && s.id !== driver?.id).map((s) => ({ s, h: weekBlocks.get(s.id) / 2 }));
+  // 新人學習天數沒排滿的提醒（那幾天老手沒做他要學的崗位，或他沒空）
+  for (const x of learners) {
+    const days = openDates.filter((d) => grid.get(`${d}|${x.id}`)?.size).length;
+    if (days < maxDays(x)) warnings.push({ type: "order", ptId: x.id, message: `新人 ${x.name} 這週只排到 ${days} 天（設每週學習 ${x.learning_days_per_week} 天）：會做的三級老手那幾天沒做他要學的崗位，或他沒空` });
+  }
+  const ptHours = staff.filter((s) => !isFullTime(s) && s.id !== driver?.id && !learners.includes(s)).map((s) => ({ s, h: weekBlocks.get(s.id) / 2 }));
   for (const lo of ptHours) {
     const ahead = ptHours.filter((hi) => (ORDER_RANK[hi.s.schedule_order] ?? 1) < (ORDER_RANK[lo.s.schedule_order] ?? 1) && hi.h < lo.h);
     if (ahead.length === 0) continue;
