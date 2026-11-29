@@ -8,13 +8,22 @@ import { AVAILABILITY_RANGES, type AvailabilityRange, type EmploymentType } from
 import { EmploymentTypeBadge } from "@/components/admin/EmploymentTypeBadge";
 
 type Pt = { id: string; name: string; employment_type: EmploymentType };
-type Availability = { pt_id: string; date: string; range: string; filled_by: string | null };
+type Availability = { pt_id: string; date: string; range: string; filled_by: string | null; start_time: string | null; end_time: string | null };
+type Times = { start: string; end: string };
+
+const CUSTOM = "自己填時間";
+// 半小時一格，午休 12:30-13:30 不能選
+const TIME_OPTIONS = ["08:30", "09:00", "09:30", "10:00", "10:30", "11:00", "11:30", "12:00", "12:30", "13:30", "14:00", "14:30", "15:00", "15:30", "16:00", "16:30", "17:00", "17:30"];
+const showTime = (t: string) => t.replace(/^0/, "");
+// 舊版排班只看上午／下午，照填的時間換算
+const rangeOf = ({ start, end }: Times): AvailabilityRange => (end <= "12:30" ? "只上午" : start >= "13:30" ? "只下午" : "全天");
 
 const rangeStyles: Record<string, string> = {
   全天: "bg-emerald-100 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-300",
   只上午: "bg-amber-100 text-amber-800 dark:bg-amber-900 dark:text-amber-300",
   只下午: "bg-amber-100 text-amber-800 dark:bg-amber-900 dark:text-amber-300",
   全天休假: "bg-zinc-200 text-zinc-600 dark:bg-zinc-700 dark:text-zinc-400",
+  [CUSTOM]: "bg-sky-100 text-sky-800 dark:bg-sky-900 dark:text-sky-300",
 };
 
 type DayLimit = { maxDays: number | null; fromWeek: string };
@@ -61,9 +70,42 @@ export function AvailabilityGrid({
   const [filledBy, setFilledBy] = useState<Map<string, string>>(
     new Map(initialAvailability.filter((a) => a.filled_by).map((a) => [`${a.pt_id}:${a.date}`, a.filled_by as string])),
   );
+  const [times, setTimes] = useState<Map<string, Times>>(
+    new Map(
+      initialAvailability
+        .filter((a) => a.start_time && a.end_time)
+        .map((a) => [`${a.pt_id}:${a.date}`, { start: a.start_time!.slice(0, 5), end: a.end_time!.slice(0, 5) }]),
+    ),
+  );
+  // 選了「自己填時間」、還沒選好時間的格子（兩個時間都選好才存）
+  const [drafts, setDrafts] = useState<Map<string, Partial<Times>>>(new Map());
   const [savingKey, setSavingKey] = useState<string | null>(null);
 
-  async function handleChange(ptId: string, date: string, range: AvailabilityRange) {
+  function handleSelect(ptId: string, date: string, value: string) {
+    const key = `${ptId}:${date}`;
+    if (value === CUSTOM) {
+      setDrafts((prev) => new Map(prev).set(key, {}));
+      return;
+    }
+    setDrafts((prev) => {
+      const next = new Map(prev);
+      next.delete(key);
+      return next;
+    });
+    handleChange(ptId, date, value as AvailabilityRange, null);
+  }
+
+  function handleTime(ptId: string, date: string, part: Partial<Times>) {
+    const key = `${ptId}:${date}`;
+    const t = { ...(drafts.get(key) ?? times.get(key)), ...part };
+    if (!t.start || !t.end || t.start >= t.end) {
+      setDrafts((prev) => new Map(prev).set(key, t));
+      return;
+    }
+    handleChange(ptId, date, rangeOf(t as Times), t as Times);
+  }
+
+  async function handleChange(ptId: string, date: string, range: AvailabilityRange, t: Times | null) {
     const key = `${ptId}:${date}`;
     setSavingKey(key);
 
@@ -71,7 +113,7 @@ export function AvailabilityGrid({
     // filled_by 由資料庫依登入帳號填入，存完讀回來顯示
     const { data, error } = await supabase
       .from("pt_daily_availability")
-      .upsert({ pt_id: ptId, date, range }, { onConflict: "pt_id,date" })
+      .upsert({ pt_id: ptId, date, range, start_time: t?.start ?? null, end_time: t?.end ?? null }, { onConflict: "pt_id,date" })
       .select("filled_by")
       .single();
 
@@ -83,6 +125,17 @@ export function AvailabilityGrid({
     }
 
     setRanges((prev) => new Map(prev).set(key, range));
+    setTimes((prev) => {
+      const next = new Map(prev);
+      if (t) next.set(key, t);
+      else next.delete(key);
+      return next;
+    });
+    setDrafts((prev) => {
+      const next = new Map(prev);
+      next.delete(key);
+      return next;
+    });
     if (data?.filled_by) setFilledBy((prev) => new Map(prev).set(key, data.filled_by));
     router.refresh();
   }
@@ -146,23 +199,57 @@ export function AvailabilityGrid({
               </td>
               {days.map((date) => {
                 const key = `${person.id}:${date}`;
-                const range = ranges.get(key) ?? "全天";
+                const custom = drafts.get(key) ?? times.get(key);
+                const value = custom ? CUSTOM : (ranges.get(key) ?? "全天");
+                const timeSelect = "rounded border border-zinc-300 bg-white px-1 py-0.5 text-xs dark:border-zinc-700 dark:bg-zinc-800";
                 return (
                   <td key={date} className="px-3 py-2">
                     <select
-                      value={range}
+                      value={value}
                       disabled={savingKey === key}
-                      onChange={(e) =>
-                        handleChange(person.id, date, e.target.value as AvailabilityRange)
-                      }
-                      className={`rounded border-none px-2 py-1 text-xs font-medium ${rangeStyles[range]}`}
+                      onChange={(e) => handleSelect(person.id, date, e.target.value)}
+                      className={`rounded border-none px-2 py-1 text-xs font-medium ${rangeStyles[value]}`}
                     >
-                      {AVAILABILITY_RANGES.map((r) => (
+                      {[...AVAILABILITY_RANGES, CUSTOM].map((r) => (
                         <option key={r} value={r}>
                           {r}
                         </option>
                       ))}
                     </select>
+                    {custom && (
+                      <div className="mt-1 flex items-center gap-1 whitespace-nowrap">
+                        <select
+                          value={custom.start ?? ""}
+                          disabled={savingKey === key}
+                          onChange={(e) => handleTime(person.id, date, { start: e.target.value })}
+                          className={timeSelect}
+                        >
+                          <option value="">--</option>
+                          {TIME_OPTIONS.slice(0, -1).map((t) => (
+                            <option key={t} value={t}>
+                              {showTime(t)}
+                            </option>
+                          ))}
+                        </select>
+                        -
+                        <select
+                          value={custom.end ?? ""}
+                          disabled={savingKey === key}
+                          onChange={(e) => handleTime(person.id, date, { end: e.target.value })}
+                          className={timeSelect}
+                        >
+                          <option value="">--</option>
+                          {TIME_OPTIONS.slice(1).map((t) => (
+                            <option key={t} value={t}>
+                              {showTime(t)}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                    {custom?.start && custom.end && custom.start >= custom.end && (
+                      <div className="mt-0.5 text-[11px] text-red-600 dark:text-red-400">結束要比開始晚</div>
+                    )}
                     {filledBy.has(key) && (
                       <div className="mt-0.5 text-[11px] text-zinc-500 dark:text-zinc-400">{filledBy.get(key)}</div>
                     )}

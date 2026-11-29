@@ -78,7 +78,7 @@ function scheduleOnce(input) {
     levelMap.get(a.pt_id).set(a.position_id, a.level);
   }
   const level = (ptId, posId) => levelMap.get(ptId)?.get(posId) ?? 1;
-  const availMap = new Map(input.availability.map((a) => [`${a.pt_id}|${a.date}`, a.range]));
+  const availMap = new Map(input.availability.map((a) => [`${a.pt_id}|${a.date}`, a]));
   const isFullTime = (s) => s.employment_type === "正職";
   // PT 每週不設上限（2026-11-28 Cynthia：時數由崗位上限決定，不限每人每週幾小時）
   const weeklyMaxBlocks = () => Infinity;
@@ -129,9 +129,11 @@ function scheduleOnce(input) {
     let blocks;
     if (extraOff.has(k)) blocks = [];
     else {
-      const range = availMap.get(k);
-      if (!range) missingAvail.add(`${s.name}|${date}`);
-      blocks = RANGE_BLOCKS[range ?? "全天"] ?? [];
+      const a = availMap.get(k);
+      if (!a) missingAvail.add(`${s.name}|${date}`);
+      // 「自己填時間」只排那段時間裡（例如新人 10:30-11:30 才來，2026-11-29 Cynthia）
+      if (a?.start_time && a.range !== "全天休假") blocks = ALL_BLOCKS.filter((b) => b >= toMin(a.start_time) && b + BLOCK <= toMin(a.end_time));
+      else blocks = RANGE_BLOCKS[a?.range ?? "全天"] ?? [];
     }
     availCache.set(k, blocks);
     return blocks;

@@ -16,7 +16,7 @@ export async function loadHourScheduleInput(supabase: SupabaseClient, monday: st
       .from("pt_staff")
       .select("id, name, is_active, employment_type, gender, can_work_saturday, saturday_group, auto_schedule_weekdays, schedule_order, main_position_ids, weekly_max_hours, learning_days_per_week, learning_hours"),
     supabase.from("pt_abilities").select("pt_id, position_id, level"),
-    supabase.from("pt_daily_availability").select("pt_id, date, range").gte("date", monday).lte("date", sunday),
+    supabase.from("pt_daily_availability").select("pt_id, date, range, start_time, end_time").gte("date", monday).lte("date", sunday),
     supabase.from("special_dates").select("date, type, name").gte("date", addDays(monday, -60)).lte("date", sunday),
     supabase.from("daily_schedule").select("date, pt_id, priority").in("date", pastSaturdays).eq("priority", 1),
     supabase
