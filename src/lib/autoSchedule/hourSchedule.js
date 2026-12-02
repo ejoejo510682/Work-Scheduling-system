@@ -113,7 +113,10 @@ function scheduleOnce(input) {
   };
   for (const d of openDates) {
     for (const p of positions) {
-      const blocks = Math.floor(Number(p[hoursKey(d, input.specialDates)] ?? 0) * 2);
+      const key = hoursKey(d, input.specialDates);
+      // 檔期週六：「週六時數」填 0 的崗位照樣不做，空白才照檔期時數（箱出貨週六不做，2026-12-02 Cynthia）
+      const saturdayOff = key === "hours_event" && getWeekdayIndex(d) === 5 && p.hours_saturday != null && Number(p.hours_saturday) === 0;
+      const blocks = saturdayOff ? 0 : Math.floor(Number(p[key] ?? 0) * 2);
       remaining.set(`${d}|${p.id}`, blocks);
       cap.set(`${d}|${p.id}`, blocks);
     }
@@ -172,7 +175,7 @@ function scheduleOnce(input) {
     return halfUsed(p, date, isMorning(block)) + other < cap.get(`${date}|${p.id}`) - (other === 0 ? 1 : 0);
   };
   const someoneLevel3At = (date, posId, block) => (occ3.get(date)?.get(`${block}|${posId}`) || 0) > 0;
-  const canDo = (s, posId, date, block, { ignoreRemaining = false } = {}) => {
+  const canDo = (s, posId, date, block, { ignoreRemaining = false, alone = false } = {}) => {
     const p = posById.get(posId);
     if (!p || !win(posId, date).has(block)) return false;
     if (!ignoreRemaining && (remaining.get(`${date}|${posId}`) || 0) <= 0) return false;
@@ -183,7 +186,7 @@ function scheduleOnce(input) {
     if (officePos && mains(s).includes(officePos.id) && posId !== officePos.id && posId !== printer?.id) return false;
     const lv = level(s.id, posId);
     if (lv < 2) return false;
-    if (lv === 2 && !someoneLevel3At(date, posId, block)) return false;
+    if (lv === 2 && !alone && !someoneLevel3At(date, posId, block)) return false;
     return true;
   };
   const assign = (s, date, block, posId) => {
@@ -655,6 +658,41 @@ function scheduleOnce(input) {
             placed = true;
           }
           if (placed) break;
+        }
+        if (placed) break;
+      }
+    }
+
+    // ── 5g. 崗位一天不到 3 小時、整天沒人做（12/11 李睿懷休假，箱出貨 2.5 小時）：還沒上班、會做（三級）的 PT 排一段剛好做完的短班，
+    // 新人也可以；不受一天至少 3 小時、午休前後各 2 小時的限制。越早開始越好（2026-12-02 Cynthia：李信賢 10:30 開始做 2.5 小時）。
+    // 會做的三級的人那天都登記沒空（休假、那段時間沒空）時，二級的新人可以一個人做（李信賢箱出貨還在學，但李睿懷休假那天由他頂；
+    // 三級的人有來、只是被排去做別的不算，2026-12-02 Cynthia）
+    const registeredFree = (y, posId) => {
+      const a = availMap.get(`${y.id}|${date}`);
+      const blocks = a?.start_time && a.range !== "全天休假" ? ALL_BLOCKS.filter((b) => b >= toMin(a.start_time) && b + BLOCK <= toMin(a.end_time)) : (RANGE_BLOCKS[a?.range ?? "全天"] ?? []);
+      return blocks.some((b) => win(posId, date).has(b));
+    };
+    for (const p of positions) {
+      const key = `${date}|${p.id}`;
+      const total = cap.get(key) || 0;
+      if (p.included_in_auto_schedule === false || total === 0 || total >= PT_MIN_BLOCKS || remaining.get(key) !== total) continue;
+      const W = [...win(p.id, date)].sort((a, b) => a - b);
+      const both = needsBothHalves(p, date);
+      const people = staff
+        .filter((x) => !isFullTime(x) && x.id !== driver?.id && (level(x.id, p.id) === 3 || (learners.includes(x) && level(x.id, p.id) === 2 && !staff.some((y) => level(y.id, p.id) === 3 && registeredFree(y, p.id)))))
+        .filter((x) => !onLeave(x, date) && cell(date, x.id).size === 0 && workDays(x, date) < PT_MAX_DAYS)
+        .filter((x) => (date === saturday ? x.can_work_saturday : x.auto_schedule_weekdays !== false))
+        .sort((a, b) => level(b.id, p.id) - level(a.id, p.id) || (ORDER_RANK[a.schedule_order] ?? 1) - (ORDER_RANK[b.schedule_order] ?? 1) || weekBlocks.get(a.id) - weekBlocks.get(b.id) || a.name.localeCompare(b.name, "zh-Hant"));
+      let placed = false;
+      for (const x of people) {
+        const avail = new Set(availableBlocks(x, date));
+        for (let i = 0; i + total <= W.length && !placed; i++) {
+          const run = W.slice(i, i + total);
+          const together = run.every((b, j) => j === 0 || b - run[j - 1] === BLOCK || (run[j - 1] + BLOCK === LUNCH_START && b === AFTERNOON_BLOCKS[0]));
+          if (!together || (both && run.every((b) => isMorning(b) === isMorning(run[0]))) || !run.every((b) => avail.has(b))) continue;
+          const snap = snapshotDay(date);
+          placed = run.every((b) => canDo(x, p.id, date, b, { alone: true }) && (assign(x, date, b, p.id), true));
+          if (!placed) restoreDay(date, snap);
         }
         if (placed) break;
       }
