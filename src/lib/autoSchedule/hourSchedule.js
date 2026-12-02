@@ -14,7 +14,7 @@
 //   6. 還有剩的零頭時數：已經上班、還沒到 6 小時的 PT 照排班順序把班往前或往後延長來補
 // 週六：1 位正職輪流（離上次上週六最久的先，只在會做週六工作的正職裡輪），那週另外休一個平日
 // （主要崗位沒有別的正職能代的人先不補休）；PT 照 B組、A組交錯、離上次上週六最久的先。
-import { getWeekDates, getWeekdayIndex, isPriorityShippingDay, isHolidayDate } from "./scheduleLogic.js";
+import { getWeekDates, getWeekdayIndex, isPriorityShippingDay, campaignOn, isHolidayDate } from "./scheduleLogic.js";
 
 const toMin = (t) => Number(t.split(":")[0]) * 60 + Number(t.split(":")[1]);
 const fmt = (m) => `${Math.floor(m / 60)}:${String(m % 60).padStart(2, "0")}`;
@@ -48,7 +48,8 @@ const OLD_SLOT_TIMES = {
 
 function hoursKey(date, specialDates) {
   const wd = getWeekdayIndex(date);
-  if (wd === 5) return "hours_saturday";
+  // 週六碰到電商檔期照檔期時數、平日的工作時段排（雙12 週六就出貨，2026-11-30 Cynthia）；下週一照舊順延加人
+  if (wd === 5) return campaignOn(date, specialDates) ? "hours_event" : "hours_saturday";
   if (isPriorityShippingDay(date, specialDates).isPriority) return "hours_event";
   return ["hours_monday", "hours_tuesday", "hours_wednesday", "hours_thursday", "hours_friday"][wd];
 }
@@ -68,7 +69,7 @@ function scheduleOnce(input) {
   const weekdayWindow = new Map(positions.map((p) => [p.id, new Set(windowBlocks(p, false))]));
   const saturdayWindow = new Map(positions.map((p) => [p.id, new Set(windowBlocks(p, true))]));
   // 每格都會查，先算好哪天是週六，不然光算星期幾就佔掉三成時間
-  const saturdayDates = new Set(weekDates.filter((d) => getWeekdayIndex(d) === 5));
+  const saturdayDates = new Set(weekDates.filter((d) => getWeekdayIndex(d) === 5 && !campaignOn(d, input.specialDates)));
   const win = (posId, date) => (saturdayDates.has(date) ? saturdayWindow : weekdayWindow).get(posId);
   const staff = input.staff.filter((s) => s.is_active);
   const staffById = new Map(staff.map((s) => [s.id, s]));
@@ -271,29 +272,34 @@ function scheduleOnce(input) {
 
   // ── 1. 本週任務：指定的人照登記的時段先放進任務崗位（新版還是用舊時段登記，對到新版時間）
   const taskPosByOldName = new Map(positions.filter((p) => p.included_in_auto_schedule === false).map((p) => [p.name, p]));
-  // 任務每個人做崗位設的時數，從登記的時段開始算（處理批發訂單設 3 小時，上午出訂單後就排 9:00-12:00，2026-11-29 Cynthia）；
-  // 崗位那天沒設時數就做滿整個時段
-  const taskBlocks = (req, pos, times) => {
-    const blocks = ALL_BLOCKS.filter((b) => b >= toMin(times[0]) && b + BLOCK <= toMin(times[1]) && win(pos.id, req.date).has(b));
-    const limit = cap.get(`${req.date}|${pos.id}`) || 0;
-    return limit > 0 ? blocks.slice(0, limit) : blocks;
+  // 一筆任務總共做崗位設的時數（處理批發訂單一筆 3 小時），登記幾個人就平分；崗位那天沒設時數就做滿整個時段。
+  // 新人不算人數，用學習的方式跟做任務的老手一起做（5f）。從登記的時段開始做；同一人同一天做兩筆，後一筆接在前一筆後面，
+  // 例如兩筆共 6 小時就是 9:00-12:30、13:30-16:00（2026-11-30 Cynthia）
+  const isLearner = (id) => learners.some((x) => x.id === id);
+  const taskTotal = (req, pos, times) =>
+    cap.get(`${req.date}|${pos.id}`) || ALL_BLOCKS.filter((b) => b >= toMin(times[0]) && b + BLOCK <= toMin(times[1]) && win(pos.id, req.date).has(b)).length;
+  const taskPlan = (s, req, pos, times, n) => {
+    const mine = cell(req.date, s.id);
+    const taskEnds = [...mine].filter(([, id]) => posById.get(id)?.included_in_auto_schedule === false).map(([b]) => b + BLOCK);
+    const start = taskEnds.length ? Math.max(...taskEnds) : toMin(times[0]);
+    const avail = new Set(availableBlocks(s, req.date));
+    return ALL_BLOCKS.filter((b) => b >= start && win(pos.id, req.date).has(b) && avail.has(b) && !mine.has(b)).slice(0, n);
   };
-  for (const req of input.taskRequests || []) {
+  const slotStart = (req) => (OLD_SLOT_TIMES[req.slot] ? toMin(OLD_SLOT_TIMES[req.slot][0]) : 9999);
+  for (const req of [...(input.taskRequests || [])].sort((a, b) => a.date.localeCompare(b.date) || slotStart(a) - slotStart(b))) {
     const pos = taskPosByOldName.get(req.position_name);
     const times = OLD_SLOT_TIMES[req.slot];
     if (!pos || !times || !openDates.includes(req.date)) {
       warnings.push({ type: "task", date: req.date, message: `${dayLabel(req.date)} ${req.slot}「${req.position_name}」新版還不會排，請手動安排` });
       continue;
     }
-    for (const id of req.pt_ids || []) {
+    const people = (req.pt_ids || []).filter((id) => staffById.has(id) && !isLearner(id));
+    const total = taskTotal(req, pos, times);
+    people.forEach((id, i) => {
       const s = staffById.get(id);
-      if (!s) continue;
-      const avail = new Set(availableBlocks(s, req.date));
-      for (const b of taskBlocks(req, pos, times)) {
-        if (!avail.has(b) || cell(req.date, s.id).has(b)) continue;
-        assign(s, req.date, b, pos.id);
-      }
-    }
+      const share = Math.floor(total / people.length) + (i < total % people.length ? 1 : 0);
+      for (const b of taskPlan(s, req, pos, times, share)) assign(s, req.date, b, pos.id);
+    });
   }
 
   // 任務沒指定人、或指定的人數不夠時，可以補的 PT：會做（二級要有三級的人一起）、那段時間都有空、
@@ -302,23 +308,23 @@ function scheduleOnce(input) {
     const pos = taskPosByOldName.get(req.position_name);
     const times = OLD_SLOT_TIMES[req.slot];
     if (!pos || !times || !openDates.includes(req.date)) return [];
-    const blocks = taskBlocks(req, pos, times);
-    const people = (req.pt_ids || []).filter((id) => staffById.has(id));
+    const total = taskTotal(req, pos, times);
+    const people = (req.pt_ids || []).filter((id) => staffById.has(id) && !isLearner(id));
     const missing = (req.headcount || 1) - people.length;
-    if (missing <= 0 || blocks.length === 0) return [];
+    if (missing <= 0 || total === 0) return [];
+    const share = Math.ceil(total / (req.headcount || 1));
     const hasLevel3 = people.some((id) => level(id, pos.id) === 3);
     const candidates = staff
-      .filter((x) => !isFullTime(x) && !people.includes(x.id) && level(x.id, pos.id) >= (hasLevel3 ? 2 : 3))
+      .filter((x) => !isFullTime(x) && !isLearner(x.id) && !people.includes(x.id) && level(x.id, pos.id) >= (hasLevel3 ? 2 : 3))
       .filter((x) => x.id !== driver?.id || !(cap.get(`${req.date}|${driverPos.id}`) > 0))
       .filter((x) => (getWeekdayIndex(req.date) === 5 ? x.can_work_saturday : x.auto_schedule_weekdays !== false))
       .filter((x) => {
-        const avail = new Set(availableBlocks(x, req.date));
         const mine = cell(req.date, x.id);
         const days = openDates.filter((d) => d !== req.date && grid.get(`${d}|${x.id}`)?.size).length;
-        return blocks.every((b) => avail.has(b) && !mine.has(b)) && mine.size + blocks.length <= PT_MAX_BLOCKS && days < PT_MAX_DAYS;
+        return taskPlan(x, req, pos, times, share).length === share && mine.size + share <= PT_MAX_BLOCKS && days < PT_MAX_DAYS;
       })
       .map((x) => x.id);
-    return [{ index, date: req.date, label: `${dayLabel(req.date)} ${req.slot}「${pos.name}」`, missing, candidates }];
+    return [{ index, date: req.date, label: `${dayLabel(req.date)} ${req.slot}「${pos.name}」`, missing, filled: people.length, candidates }];
   });
 
   // 本週任務放完，PT 一天超過 6 小時的提醒（任務登記是照舊時段登記的，上午、下午都登記就會超過）
@@ -633,7 +639,9 @@ function scheduleOnce(input) {
       const need = Math.round((x.learning_hours || 1) * 2);
       const xAvail = new Set(availableBlocks(x, date));
       let placed = false;
-      for (const p of positions.filter((q) => q.included_in_auto_schedule !== false && level(x.id, q.id) === 2)) {
+      // 任務也可以學（例如處理批發訂單老手做 3 小時，新人跟著做 1 小時，2026-11-30 Cynthia），任務先
+      const taskFirst = (q) => Number(q.included_in_auto_schedule === false);
+      for (const p of positions.filter((q) => level(x.id, q.id) === 2).sort((a, b) => taskFirst(b) - taskFirst(a))) {
         for (const m of staff.filter((y) => level(y.id, p.id) === 3)) {
           const mine = [...cell(date, m.id)].filter(([, id]) => id === p.id).map(([b]) => b).sort((a, b) => a - b);
           for (let i = 0; i + need <= mine.length && !placed; i++) {
@@ -653,7 +661,81 @@ function scheduleOnce(input) {
     }
     extendPts();
 
+    fixFragments(date);
     smoothHandoffs(date);
+  }
+
+  // 一人一天做同一個崗位最少 1 小時（2026-11-30 Cynthia：黃依婷最後半小時無包裝看不懂要幹嘛）。印訂單、上午下午都要有人的崗位
+  // （箱出貨）、車趟、任務、新人學習、正職不算。只有半小時的人：先讓接著做這個崗位的人多做這半小時；不行就他多做半小時湊成
+  // 1 小時，從做同一個崗位、做比較多的人那裡拿；都不行就不排這半小時，寧願空著列為缺
+  function exemptFromMin(s, posId) {
+    const p = posById.get(posId);
+    return isFullTime(s) || s.id === driver?.id || learners.includes(s) || posId === printer?.id || posId === driverPos?.id || !!p?.split_halves || p?.included_in_auto_schedule === false;
+  }
+  function fragments(date) {
+    const out = [];
+    for (const s of staff) {
+      const byPos = new Map();
+      for (const [b, id] of cell(date, s.id)) byPos.set(id, [...(byPos.get(id) || []), b]);
+      for (const [id, bs] of byPos) if (bs.length === 1 && !exemptFromMin(s, id)) out.push({ s, posId: id, b: bs[0] });
+    }
+    return out;
+  }
+  // 二級的人那一格沒有三級的人在
+  function orphans(date) {
+    return staff.reduce((n, x) => n + [...cell(date, x.id)].filter(([b, id]) => level(x.id, id) === 2 && !someoneLevel3At(date, id, b)).length, 0);
+  }
+  function shiftOk(s, date) {
+    const bs = [...cell(date, s.id).keys()];
+    return isFullTime(s) || bs.length === 0 || (bs.length >= PT_MIN_BLOCKS && bs.length <= dayMaxBlocks(s) && lunchOk(bs));
+  }
+  function fixFragments(date) {
+    const helpers = (s) => staff.filter((y) => y.id !== s.id && !isFullTime(y) && y.id !== driver?.id && !learners.includes(y));
+    for (const { s, posId, b } of fragments(date)) {
+      if (cell(date, s.id).get(b) !== posId) continue;
+      const before = orphans(date);
+      const tryChange = (change) => {
+        const snap = snapshotDay(date);
+        const ok = change() && shiftOk(s, date) && orphans(date) <= before;
+        if (!ok) restoreDay(date, snap);
+        return ok;
+      };
+      const bs = [...cell(date, s.id).keys()].sort((x, y) => x - y);
+      const outer = b === bs[bs.length - 1] ? ALL_BLOCKS[ALL_BLOCKS.indexOf(b) + 1] : ALL_BLOCKS[ALL_BLOCKS.indexOf(b) - 1];
+      const gaveAway = helpers(s).some((y) =>
+        tryChange(() => {
+          const mine = cell(date, y.id);
+          if (mine.has(b) || ![b - BLOCK, b + BLOCK].some((n) => mine.get(n) === posId) || !availableBlocks(y, date).includes(b)) return false;
+          unassign(s, date, b);
+          if (!canDo(y, posId, date, b, { ignoreRemaining: true }) || !keepsSequence(y, date, b, posId)) return false;
+          assign(y, date, b, posId);
+          return shiftOk(y, date);
+        }),
+      );
+      if (gaveAway) continue;
+      const grew =
+        outer !== undefined &&
+        helpers(s).some((y) => {
+          const ys = [...cell(date, y.id).keys()].sort((p, q) => p - q);
+          if (ys.filter((x) => cell(date, y.id).get(x) === posId).length < 3) return false;
+          return [ys[0], ys[ys.length - 1]]
+            .filter((d) => cell(date, y.id).get(d) === posId)
+            .some((d) =>
+              tryChange(() => {
+                if (cell(date, s.id).has(outer) || !availableBlocks(s, date).includes(outer)) return false;
+                unassign(y, date, d);
+                if (!canDo(s, posId, date, outer, { ignoreRemaining: true }) || !keepsSequence(s, date, outer, posId)) return false;
+                assign(s, date, outer, posId);
+                return shiftOk(y, date);
+              }),
+            );
+        });
+      if (grew) continue;
+      tryChange(() => {
+        unassign(s, date, b);
+        return true;
+      });
+    }
   }
 
   // 同一個崗位換人接手時，時間要接在一起，不要中間空半小時又有人來（2026-11-29 Cynthia：無包裝）。
@@ -694,6 +776,7 @@ function scheduleOnce(input) {
           const before = ids.reduce((n, id) => n + handoffGaps(date, id), 0);
           if (before === 0) continue;
           const halvesBefore = ids.map((id) => halvesOk(posById.get(id)));
+          const fragBefore = fragments(date).length;
           for (const e of [e1, e2]) {
             unassign(e.s, date, e.b);
             assign(e.s, date, e.b, e.to);
@@ -701,7 +784,8 @@ function scheduleOnce(input) {
           const ok =
             [e1, e2].every((e) => canDo(e.s, e.to, date, e.b, { ignoreRemaining: true }) && keepsSequence(e.s, date, e.b, e.to) && stillOk(date, e.b, e.from)) &&
             ids.every((id, i) => !halvesBefore[i] || halvesOk(posById.get(id))) &&
-            ids.reduce((n, id) => n + handoffGaps(date, id), 0) < before;
+            ids.reduce((n, id) => n + handoffGaps(date, id), 0) < before &&
+            fragments(date).length <= fragBefore;
           if (ok) {
             improved = true;
             break;
@@ -838,6 +922,38 @@ function scheduleOnce(input) {
     return ok ? plan : null;
   }
 
+  // ── 同一個排班順序的 PT 時數平均一點：時數多的人把一天的班讓給時數少、那天有空的人，崗位不能多缺（2026-11-30 Cynthia：
+  // 李玄鳳、葉翠茹都是最後才排，以前時數一樣就照名字，李玄鳳每次先挑）。週六照輪流，不換；有任務的那天不換
+  const regulars = staff.filter((s) => !isFullTime(s) && s.id !== driver?.id && !learners.includes(s));
+  const rankOf = (s) => ORDER_RANK[s.schedule_order] ?? 1;
+  const taskOn = (s, date) => [...cell(date, s.id).values()].some((id) => posById.get(id)?.included_in_auto_schedule === false);
+  const tryBalance = () => {
+    for (const hi of [...regulars].sort((a, b) => weekBlocks.get(b.id) - weekBlocks.get(a.id))) {
+      for (const lo of [...regulars].sort((a, b) => weekBlocks.get(a.id) - weekBlocks.get(b.id))) {
+        const gap = weekBlocks.get(hi.id) - weekBlocks.get(lo.id);
+        if (hi === lo || rankOf(hi) !== rankOf(lo) || gap <= 0) continue;
+        for (const date of openDates) {
+          if (date === saturday || !cell(date, hi.id).size || cell(date, lo.id).size || taskOn(hi, date)) continue;
+          if (lo.auto_schedule_weekdays === false || onLeave(lo, date) || workDays(lo, date) >= PT_MAX_DAYS) continue;
+          const before = shortBlocks(date);
+          const orphanBefore = orphans(date);
+          const snap = snapshotDay(date);
+          for (const b of [...cell(date, hi.id).keys()]) unassign(hi, date, b);
+          const shift = bestShift(lo, date, dayMaxBlocks(lo), false);
+          if (shift) for (const [b, posId] of shift) assign(lo, date, b, posId);
+          fixFragments(date);
+          if (shift && shortBlocks(date) <= before && orphans(date) <= orphanBefore && Math.abs(weekBlocks.get(hi.id) - weekBlocks.get(lo.id)) < gap) {
+            smoothHandoffs(date);
+            return true;
+          }
+          restoreDay(date, snap);
+        }
+      }
+    }
+    return false;
+  };
+  for (let round = 0; round < 30 && tryBalance(); round++);
+
   // ── 提醒
   for (const d of openDates) {
     for (const p of positions) {
@@ -960,6 +1076,13 @@ function pickTaskStaff(input) {
       picked.get(opening.index).pop();
       if (!choice || short < choice.short || (short === choice.short && rank.get(id) < rank.get(choice.id))) choice = { id, short };
     }
+    // 一筆任務總時數固定，第二個人起只是分著做：排了反而讓其他崗位缺更多（例如會箱出貨的人被拉去做任務）就不排
+    // （2026-11-30 Cynthia：批發訂單一筆總共 3 小時）
+    if (opening.filled > 0 && choice.short > weekBest(withPicks()).shortBlocks) {
+      notes.push({ type: "task", date: opening.date, message: `${opening.label} 登記 ${opening.filled + opening.missing} 人，只排了 ${opening.filled} 人：再加人分著做會讓其他崗位缺人，總時數由已經排的人做完` });
+      skip.add(opening.index);
+      continue;
+    }
     picked.set(opening.index, [...(picked.get(opening.index) || []), choice.id]);
     notes.push({ type: "task", date: opening.date, ptId: choice.id, message: `${opening.label} 自動安排 ${name.get(choice.id)}` });
   }
@@ -974,17 +1097,27 @@ function weekBest(input) {
     const candidates = best.shortCells.flatMap(({ date, positionId }) =>
       [...best.idleCapable(date, positionId), ...best.capable(positionId)].flatMap((s) => [
         `${s.id}|shorten`,
-        ...best.workDates(s.id).filter((d) => d !== date && d !== best.saturday).map((d) => `${s.id}|${d}`),
+        // 週六也可以試著不排：只有他會做的崗位平日缺人、週六他做的事別人能做時，他週六休、平日多上一天（2026-11-30 Cynthia：12/14 箱出貨）
+        ...best.workDates(s.id).filter((d) => d !== date).map((d) => `${s.id}|${d}`),
       ]),
     );
     const key = candidates.find((k) => !tried.has(k) && !extraDaysOff.has(k));
     if (!key) break;
-    tried.add(key);
-    const attemptOff = new Set([...extraDaysOff, key]);
-    const attempt = scheduleOnce({ ...input, extraDaysOff: attemptOff });
-    if (attempt.shortBlocks < best.shortBlocks || (attempt.shortBlocks === best.shortBlocks && attempt.orderGap < best.orderGap)) {
-      best = attempt;
-      extraDaysOff = attemptOff;
+    // 同一個人的選項（每天少排一點、哪天不排）一起試，挑最好的：照日期先試到的那天不一定最好（2026-11-30：李睿懷週一不排只少缺一點，週六不排才夠）
+    const person = key.split("|")[0];
+    const group = [...new Set(candidates.filter((k) => k.split("|")[0] === person && !tried.has(k) && !extraDaysOff.has(k)))];
+    let pick = null;
+    for (const k of group) {
+      tried.add(k);
+      const attemptOff = new Set([...extraDaysOff, k]);
+      const attempt = scheduleOnce({ ...input, extraDaysOff: attemptOff });
+      const than = pick?.attempt ?? best;
+      if (attempt.shortBlocks < than.shortBlocks || (attempt.shortBlocks === than.shortBlocks && attempt.orderGap < than.orderGap)) pick = { attempt, attemptOff };
+    }
+    trials += group.length - 1;
+    if (pick) {
+      best = pick.attempt;
+      extraDaysOff = pick.attemptOff;
     }
   }
   return best;

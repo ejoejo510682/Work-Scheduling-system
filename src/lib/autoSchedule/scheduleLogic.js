@@ -3146,4 +3146,4 @@ function checkWeekSchedule(input) {
   return { warnings, idleByDate };
 }
 
-export { generateWeekSchedule, checkWeekSchedule, isPriorityShippingDay, getWeekDates, getWeekdayIndex, isHolidayDate };
+export { generateWeekSchedule, checkWeekSchedule, isPriorityShippingDay, campaignOn, getWeekDates, getWeekdayIndex, isHolidayDate };
