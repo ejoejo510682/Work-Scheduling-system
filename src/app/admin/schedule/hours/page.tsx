@@ -5,6 +5,7 @@ import { addDays, getDefaultWeekMonday, getMonday } from "@/lib/date";
 import { loadHourScheduleInput } from "@/lib/autoSchedule/loadHourInput";
 import { generateHourSchedule } from "@/lib/autoSchedule/hourSchedule";
 import { LightModeToggle } from "./LightModeToggle";
+import { OverridesPanel } from "./OverridesPanel";
 
 // 新版排班（時數制）試排頁：每次打開都照目前的設定重新試排，不存檔、不影響現在的班表
 type Segment = { date: string; pt_id: string; position_id: string; start: string; end: string };
@@ -38,6 +39,7 @@ const ORDER_RANK: Record<string, number> = { 優先: 0, 一般: 1, 最後: 2 };
 const WARNING_GROUPS: [string, string][] = [
   ["shortage", "時數不夠／排不進去"],
   ["pairing", "人數搭配不夠"],
+  ["override", "臨時指定"],
   ["task", "本週任務"],
   ["order", "排班順序"],
   ["surplus", "有空沒工作"],
@@ -118,6 +120,13 @@ export default async function HourSchedulePreviewPage({ searchParams }: { search
           </span>
         ))}
       </div>
+
+      <OverridesPanel
+        days={days}
+        people={people.map((s) => ({ id: s.id, name: s.name, employment_type: s.employment_type }))}
+        positions={positions.filter((p) => p.included_in_auto_schedule !== false).map((p) => ({ id: p.id, name: p.name }))}
+        overrides={input.overrides}
+      />
 
       <section className="mt-6">
         <h2 className="font-bold text-zinc-900 dark:text-zinc-50">每人本週時數</h2>

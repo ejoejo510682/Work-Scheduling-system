@@ -144,6 +144,11 @@ function scheduleOnce(input) {
     return blocks;
   };
   const onLeave = (s, date) => availableBlocks(s, date).length === 0;
+  // 本人登記的可上班時間（不管整週調整時試著不排的日子）
+  const registeredBlocks = (s, date) => {
+    const a = availMap.get(`${s.id}|${date}`);
+    return a?.start_time && a.range !== "全天休假" ? ALL_BLOCKS.filter((b) => b >= toMin(a.start_time) && b + BLOCK <= toMin(a.end_time)) : (RANGE_BLOCKS[a?.range ?? "全天"] ?? []);
+  };
 
   // 每天每格每個崗位排了幾個人（另外記三級的人數），邊排邊記，不用每次重算
   const occ = new Map(); // date -> Map(`${block}|${posId}` -> 人數)
@@ -316,6 +321,28 @@ function scheduleOnce(input) {
     });
   }
 
+  // ── 1b. 臨時指定：指定某人某天某段時間做某個崗位，先放進去、之後的調整都不動，其他人照規則排在旁邊
+  // （2026-12-04 Cynthia：12/8 小玉休假，讓預備轉正的人控出貨）。登記沒空的時間照樣排、提醒一下
+  const pins = new Set(); // `${date}|${ptId}|${block}`
+  const pinnedPositions = new Map(); // `${date}|${ptId}` -> Set(posId)
+  for (const o of input.overrides || []) {
+    const s = staffById.get(o.pt_id);
+    const p = posById.get(o.position_id);
+    if (!s || !p || !openDates.includes(o.date)) continue;
+    const registered = new Set(registeredBlocks(s, o.date));
+    const blocks = ALL_BLOCKS.filter((b) => b >= toMin(o.start_time) && b + BLOCK <= toMin(o.end_time) && !cell(o.date, s.id).has(b));
+    for (const b of blocks) {
+      assign(s, o.date, b, p.id);
+      pins.add(`${o.date}|${s.id}|${b}`);
+    }
+    const k = `${o.date}|${s.id}`;
+    pinnedPositions.set(k, new Set([...(pinnedPositions.get(k) || []), p.id]));
+    const off = blocks.filter((b) => !registered.has(b));
+    if (off.length) warnings.push({ type: "override", date: o.date, ptId: s.id, message: `${dayLabel(o.date)} ${s.name} 臨時指定做${p.name}，其中 ${off.length / 2} 小時是他登記沒空的時間，照樣排` });
+  }
+  const isPinned = (date, ptId, b) => pins.has(`${date}|${ptId}|${b}`);
+  const pinnedDay = (date, ptId) => pinnedPositions.has(`${date}|${ptId}`);
+
   // 任務沒指定人、或指定的人數不夠時，可以補的 PT：會做（二級要有三級的人一起）、那段時間都有空、
   // 加上任務一天不超過 6 小時、一週不超過 5 天；車趟的人那天車趟有時數就不挑（2026-11-29 Cynthia：只挑 PT）
   const taskOpenings = (input.taskRequests || []).flatMap((req, index) => {
@@ -471,7 +498,7 @@ function scheduleOnce(input) {
       return true;
     };
     // 有任務的人不重排（重排會把任務拿掉）
-    const hasTask = (x) => [...cell(date, x.id).values()].some((id) => posById.get(id)?.included_in_auto_schedule === false);
+    const hasTask = (x) => pinnedDay(date, x.id) || [...cell(date, x.id).values()].some((id) => posById.get(id)?.included_in_auto_schedule === false);
     const skipped = pts.filter((s) => !placeShift(s, false));
     for (const s of skipped) placeShift(s, true);
 
@@ -534,7 +561,7 @@ function scheduleOnce(input) {
       if (p.included_in_auto_schedule === false || left === 0 || left >= PT_MIN_BLOCKS || PT_MIN_BLOCKS - left > left) continue;
       // 正職只讓出湊滿 3 小時需要的格數（從一天最後面讓），不要讓正職整個下午沒事做
       const freed = fullTimers
-        .flatMap((s) => (mains(s).includes(p.id) ? [] : [...cell(date, s.id)].filter(([, id]) => id === p.id).map(([b]) => [s, b])))
+        .flatMap((s) => (mains(s).includes(p.id) ? [] : [...cell(date, s.id)].filter(([b, id]) => id === p.id && !isPinned(date, s.id, b)).map(([b]) => [s, b])))
         .sort((a, b) => b[1] - a[1])
         .slice(0, PT_MIN_BLOCKS - left);
       if (left + freed.length < PT_MIN_BLOCKS) continue;
@@ -569,7 +596,7 @@ function scheduleOnce(input) {
         if (left === 0) break;
         const mine = [...cell(date, s.id)].sort((a, b) => b[0] - a[0]);
         for (const [b, posId] of mine) {
-          if (left === 0 || posId === p.id || mains(s).includes(posId) || !win(p.id, date).has(b)) break;
+          if (left === 0 || posId === p.id || mains(s).includes(posId) || !win(p.id, date).has(b) || isPinned(date, s.id, b)) break;
           unassign(s, date, b);
           if (canDo(s, p.id, date, b) && keepsSequence(s, date, b, p.id)) {
             assign(s, date, b, p.id);
@@ -633,7 +660,7 @@ function scheduleOnce(input) {
       for (const y of pts) {
         let left = remaining.get(`${date}|${p.id}`) || 0;
         const mine = [...cell(date, y.id)].sort((a, b) => b[0] - a[0]);
-        if (left === 0 || y.id === driver?.id || mine.length === 0 || mine.every(([b]) => isMorning(b) === isMorning(mine[0][0]))) continue;
+        if (left === 0 || y.id === driver?.id || pinnedDay(date, y.id) || mine.length === 0 || mine.every(([b]) => isMorning(b) === isMorning(mine[0][0]))) continue;
         const before = shortBlocks(date);
         const snap = snapshotDay(date);
         for (const [b, posId] of mine) {
@@ -689,10 +716,11 @@ function scheduleOnce(input) {
     // 新人也可以；不受一天至少 3 小時、午休前後各 2 小時的限制。越早開始越好（2026-12-02 Cynthia：李信賢 10:30 開始做 2.5 小時）。
     // 會做的三級的人那天都登記沒空（休假、那段時間沒空）時，二級的新人可以一個人做（李信賢箱出貨還在學，但李睿懷休假那天由他頂；
     // 三級的人有來、只是被排去做別的不算，2026-12-02 Cynthia）
+    // 臨時指定去做別的崗位的人也不算有空（2026-12-04 Cynthia：李睿懷控出貨那天，箱出貨由李信賢頂）
     const registeredFree = (y, posId) => {
-      const a = availMap.get(`${y.id}|${date}`);
-      const blocks = a?.start_time && a.range !== "全天休假" ? ALL_BLOCKS.filter((b) => b >= toMin(a.start_time) && b + BLOCK <= toMin(a.end_time)) : (RANGE_BLOCKS[a?.range ?? "全天"] ?? []);
-      return blocks.some((b) => win(posId, date).has(b));
+      const pinned = pinnedPositions.get(`${date}|${y.id}`);
+      if (pinned && !pinned.has(posId)) return false;
+      return registeredBlocks(y, date).some((b) => win(posId, date).has(b));
     };
     for (const p of positions) {
       const key = `${date}|${p.id}`;
@@ -746,7 +774,7 @@ function scheduleOnce(input) {
       let best = null;
       for (const x of staff.filter(regular)) {
         const mine = [...cell(date, x.id)];
-        if (mine.length === 0 || mine.some(([, id]) => posById.get(id)?.included_in_auto_schedule === false)) continue;
+        if (mine.length === 0 || pinnedDay(date, x.id) || mine.some(([, id]) => posById.get(id)?.included_in_auto_schedule === false)) continue;
         // 換人只換排班順序一樣或更前面的人（不要把優先的人的班讓給最後才排的人）
         for (const z of [x, ...staff.filter((y) => regular(y) && rankOf(y) <= rankOf(x) && cell(date, y.id).size === 0 && canWorkToday(y))]) {
           const snap = snapshotDay(date);
@@ -780,7 +808,7 @@ function scheduleOnce(input) {
     for (const s of staff) {
       const byPos = new Map();
       for (const [b, id] of cell(date, s.id)) byPos.set(id, [...(byPos.get(id) || []), b]);
-      for (const [id, bs] of byPos) if (bs.length === 1 && !exemptFromMin(s, id)) out.push({ s, posId: id, b: bs[0] });
+      for (const [id, bs] of byPos) if (bs.length === 1 && !exemptFromMin(s, id) && !isPinned(date, s.id, bs[0])) out.push({ s, posId: id, b: bs[0] });
     }
     return out;
   }
@@ -822,7 +850,7 @@ function scheduleOnce(input) {
           const ys = [...cell(date, y.id).keys()].sort((p, q) => p - q);
           if (ys.filter((x) => cell(date, y.id).get(x) === posId).length < 3) return false;
           return [ys[0], ys[ys.length - 1]]
-            .filter((d) => cell(date, y.id).get(d) === posId)
+            .filter((d) => cell(date, y.id).get(d) === posId && !isPinned(date, y.id, d))
             .some((d) =>
               tryChange(() => {
                 if (cell(date, s.id).has(outer) || !availableBlocks(s, date).includes(outer)) return false;
@@ -861,7 +889,7 @@ function scheduleOnce(input) {
         for (let i = 1; i < bs.length; i++) {
           const [b0, a] = bs[i - 1];
           const [b1, c] = bs[i];
-          if (a === c || !movable(s, a) || !movable(s, c)) continue;
+          if (a === c || !movable(s, a) || !movable(s, c) || isPinned(date, s.id, b0) || isPinned(date, s.id, b1)) continue;
           out.push({ s, b: b0, from: a, to: c }, { s, b: b1, from: c, to: a });
         }
         return out;
@@ -1043,7 +1071,7 @@ function scheduleOnce(input) {
         const gap = weekBlocks.get(hi.id) - weekBlocks.get(lo.id);
         if (hi === lo || rankOf(hi) !== rankOf(lo) || gap <= 0) continue;
         for (const date of openDates) {
-          if (date === saturday || !cell(date, hi.id).size || cell(date, lo.id).size || taskOn(hi, date)) continue;
+          if (date === saturday || !cell(date, hi.id).size || cell(date, lo.id).size || taskOn(hi, date) || pinnedDay(date, hi.id)) continue;
           if (lo.auto_schedule_weekdays === false || onLeave(lo, date) || workDays(lo, date) >= PT_MAX_DAYS) continue;
           const before = shortBlocks(date);
           const orphanBefore = orphans(date);
