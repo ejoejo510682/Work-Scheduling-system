@@ -641,16 +641,24 @@ function scheduleOnce(input) {
     for (const x of learners.filter((t) => !onLeave(t, date) && cell(date, t.id).size === 0 && workDays(t, date) < maxDays(t))) {
       const need = Math.round((x.learning_hours || 1) * 2);
       const xAvail = new Set(availableBlocks(x, date));
-      let placed = false;
-      // 任務也可以學（例如處理批發訂單老手做 3 小時，新人跟著做 1 小時，2026-11-30 Cynthia），任務先
+      // 任務也可以學（例如處理批發訂單老手做 3 小時，新人跟著做 1 小時，2026-11-30 Cynthia），任務先。
+      // 那天有好幾個他要學的崗位都有老手在做、他也有空時，每個崗位都學「每次學習幾小時」（一天最多兩個崗位、不跳回，
+      // 2026-12-03 Cynthia：12/7 批發訂單、箱出貨各學 1 小時）
       const taskFirst = (q) => Number(q.included_in_auto_schedule === false);
       for (const p of positions.filter((q) => level(x.id, q.id) === 2).sort((a, b) => taskFirst(b) - taskFirst(a))) {
+        let placed = false;
         for (const m of staff.filter((y) => level(y.id, p.id) === 3)) {
           const mine = [...cell(date, m.id)].filter(([, id]) => id === p.id).map(([b]) => b).sort((a, b) => a - b);
           for (let i = 0; i + need <= mine.length && !placed; i++) {
             const bs = mine.slice(i, i + need);
             const together = bs.every((b, j) => j === 0 || b - bs[j - 1] === BLOCK || (bs[j - 1] + BLOCK === LUNCH_START && b === AFTERNOON_BLOCKS[0]));
-            if (!together || !lunchOk(bs) || !bs.every((b) => xAvail.has(b) && canDo(x, p.id, date, b, { ignoreRemaining: true }))) continue;
+            if (!together || bs.some((b) => cell(date, x.id).has(b)) || !lunchOk([...cell(date, x.id).keys(), ...bs])) continue;
+            const after = new Map(cell(date, x.id));
+            for (const b of bs) after.set(b, p.id);
+            const order = [...after].sort((a, b) => a[0] - b[0]).map(([, id]) => id);
+            const runs = order.filter((id, j) => j === 0 || order[j - 1] !== id);
+            if (new Set(runs).size !== runs.length || runs.length > MAX_POSITIONS_PER_DAY) continue;
+            if (!bs.every((b) => xAvail.has(b) && canDo(x, p.id, date, b, { ignoreRemaining: true }))) continue;
             for (const b of bs) {
               assign(x, date, b, p.id);
               remaining.set(`${date}|${p.id}`, remaining.get(`${date}|${p.id}`) + 1);
@@ -659,7 +667,6 @@ function scheduleOnce(input) {
           }
           if (placed) break;
         }
-        if (placed) break;
       }
     }
 
