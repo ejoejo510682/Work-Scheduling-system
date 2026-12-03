@@ -493,18 +493,22 @@ function scheduleOnce(input) {
           // 半天班往午休另一邊延長時，一格一格加會違反「午休前後各至少 2 小時」，要一次加 2 小時
           // （例如李玄鳳只排下午 4 小時，早上 10:30-12:30 的出貨還缺人，2026-11-28）
           const side = worked.every((b) => isMorning(b) === isMorning(worked[0])) ? isMorning(worked[0]) : null;
-          if (extended || side === null || mine.size + LUNCH_SIDE_MIN_BLOCKS > dayMaxBlocks(s) || weeklyLeft() < LUNCH_SIDE_MIN_BLOCKS) continue;
+          // 原本的班沒貼著午休時（例如 14:30 才上班），午休到原本的班中間也要補上，不然中間空一段（2026-12-03 Cynthia：12/8 陳語姍 13:30-14:30 空著）
+          if (extended || side === null) continue;
+          const lunchGap = ALL_BLOCKS.filter((b) => isMorning(b) === side && (side ? b > worked[worked.length - 1] : b < worked[0]));
+          const need = lunchGap.length + LUNCH_SIDE_MIN_BLOCKS;
+          if (mine.size + need > dayMaxBlocks(s) || weeklyLeft() < need || lunchGap.some((b) => !avail.includes(b))) continue;
           const other = avail.filter((b) => isMorning(b) !== side);
           const jump = side ? other.slice(0, LUNCH_SIDE_MIN_BLOCKS) : other.slice(-LUNCH_SIDE_MIN_BLOCKS);
           if (jump.length < LUNCH_SIDE_MIN_BLOCKS || jump.some((b, i) => i > 0 && b - jump[i - 1] !== 30)) continue;
           const added = [];
-          for (const b of side ? jump : [...jump].reverse()) {
+          for (const b of side ? [...lunchGap, ...jump] : [...lunchGap, ...jump].reverse()) {
             const posId = pickPosition(s, date, b, mains(s));
             if (!posId) break;
             assign(s, date, b, posId);
             added.push(b);
           }
-          if (added.length === LUNCH_SIDE_MIN_BLOCKS) extended = true;
+          if (added.length === need) extended = true;
           else for (const b of added) unassign(s, date, b);
         }
       }
