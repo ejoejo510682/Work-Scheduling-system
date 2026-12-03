@@ -12,6 +12,7 @@
 //      其他崗位都滿了時，只排車趟那一小時也照樣上班
 //   一天裡換到下一個崗位後不再回到前面做過的崗位（不會跳去別的工作半小時又跳回來），一天最多兩個崗位
 //   6. 還有剩的零頭時數：已經上班、還沒到 6 小時的 PT 照排班順序把班往前或往後延長來補
+//   7. 整週排好後，有設「同時至少幾人」的崗位（出貨）再調一次，讓 PT 補到只有一個人的時段
 // 週六：1 位正職輪流（離上次上週六最久的先，只在會做週六工作的正職裡輪），那週另外休一個平日
 // （主要崗位沒有別的正職能代的人先不補休）；PT 照 B組、A組交錯、離上次上週六最久的先。
 import { getWeekDates, getWeekdayIndex, isPriorityShippingDay, campaignOn, isHolidayDate } from "./scheduleLogic.js";
@@ -175,6 +176,16 @@ function scheduleOnce(input) {
     return halfUsed(p, date, isMorning(block)) + other < cap.get(`${date}|${p.id}`) - (other === 0 ? 1 : 0);
   };
   const someoneLevel3At = (date, posId, block) => (occ3.get(date)?.get(`${block}|${posId}`) || 0) > 0;
+  // 崗位設「同時至少幾人」：在時數上限內盡量讓每個時段都有這麼多人一起做（2026-12-03 Cynthia：出貨一個正職搭 PT，不要一個人做）
+  const minStaff = (posId) => Math.max(0, Number(posById.get(posId)?.min_staff) || 0);
+  const pairPositions = positions.filter((p) => minStaff(p.id) >= 2 && p.included_in_auto_schedule !== false);
+  const underStaffed = (date, posId, block) => (occ.get(date)?.get(`${block}|${posId}`) || 0) < minStaff(posId);
+  // 人數不夠的格數：每格差幾人加總（那天這個崗位沒時數不算）
+  let pairAware = false; // 只在最後人數搭配時，找班才優先補人不夠的時段（一開始就這樣排會打亂排班順序）
+  const pairDeficit = (date) =>
+    pairPositions
+      .filter((p) => (cap.get(`${date}|${p.id}`) || 0) > 0)
+      .reduce((n, p) => n + [...win(p.id, date)].reduce((m, b) => m + Math.max(0, minStaff(p.id) - (occ.get(date)?.get(`${b}|${p.id}`) || 0)), 0), 0);
   const canDo = (s, posId, date, block, { ignoreRemaining = false, alone = false } = {}) => {
     const p = posById.get(posId);
     if (!p || !win(posId, date).has(block)) return false;
@@ -714,6 +725,49 @@ function scheduleOnce(input) {
     smoothHandoffs(date);
   }
 
+  // 有設「同時至少幾人」的崗位還有人數不夠的時段：一個 PT 的班整段拿掉，換他自己或那天還沒上班的 PT 重找一段班
+  // （這時找班會優先補到人不夠的時段），原本的人有剩的時數再找一次。缺的時數、二級沒三級陪、不到 1 小時的零頭、
+  // 排班順序都沒變差，人數不夠的格數有變少才用。整週排好才做一次（每次試排都做太慢）
+  function pairUp(date) {
+    const regular = (s) => !isFullTime(s) && s.id !== driver?.id && !learners.includes(s);
+    const canWorkToday = (s) =>
+      !onLeave(s, date) && workDays(s, date) < PT_MAX_DAYS && (date === saturday ? s.can_work_saturday : s.auto_schedule_weekdays !== false);
+    // 同一個排班順序裡時數差多少（不要為了搭配讓同順序的人時數更不平均）
+    const spread = () => {
+      const rs = staff.filter(regular);
+      return rs.reduce((n, a) => n + rs.filter((b) => rankOf(b) === rankOf(a)).reduce((m, b) => m + Math.abs(weekBlocks.get(a.id) - weekBlocks.get(b.id)), 0), 0);
+    };
+    const state = () => ({ short: shortBlocks(date), orphans: orphans(date), frags: fragments(date).length, deficit: pairDeficit(date), order: orderGapNow(), spread: spread() });
+    const notWorse = (a, b) => a.short <= b.short && a.orphans <= b.orphans && a.frags <= b.frags && a.order <= b.order && a.spread <= b.spread;
+    pairAware = true;
+    for (let round = 0; round < 5; round++) {
+      const before = state();
+      if (before.deficit === 0) break;
+      let best = null;
+      for (const x of staff.filter(regular)) {
+        const mine = [...cell(date, x.id)];
+        if (mine.length === 0 || mine.some(([, id]) => posById.get(id)?.included_in_auto_schedule === false)) continue;
+        // 換人只換排班順序一樣或更前面的人（不要把優先的人的班讓給最後才排的人）
+        for (const z of [x, ...staff.filter((y) => regular(y) && rankOf(y) <= rankOf(x) && cell(date, y.id).size === 0 && canWorkToday(y))]) {
+          const snap = snapshotDay(date);
+          for (const [b] of mine) unassign(x, date, b);
+          const shift = bestShift(z, date, z === x ? mine.length : dayMaxBlocks(z), false);
+          if (shift) for (const [b, posId] of shift) assign(z, date, b, posId);
+          if (shift && z !== x) {
+            const rest = bestShift(x, date, dayMaxBlocks(x), false);
+            if (rest) for (const [b, posId] of rest) assign(x, date, b, posId);
+          }
+          const after = state();
+          if (shift && notWorse(after, before) && after.deficit < (best?.after.deficit ?? before.deficit)) best = { after, snap: snapshotDay(date) };
+          restoreDay(date, snap);
+        }
+      }
+      if (!best) break;
+      restoreDay(date, best.snap);
+    }
+    pairAware = false;
+  }
+
   // 一人一天做同一個崗位最少 1 小時（2026-11-30 Cynthia：黃依婷最後半小時無包裝看不懂要幹嘛）。印訂單、上午下午都要有人的崗位
   // （箱出貨）、車趟、任務、新人學習、正職不算。只有半小時的人：先讓接著做這個崗位的人多做這半小時；不行就他多做半小時湊成
   // 1 小時，從做同一個崗位、做比較多的人那裡拿；都不行就不排這半小時，寧願空著列為缺
@@ -850,6 +904,12 @@ function scheduleOnce(input) {
     }
   }
 
+  // 排班順序差距：排序後面的人比前面的人多出來的時數加總
+  function orderGapNow() {
+    const hs = staff.filter((s) => !isFullTime(s) && s.id !== driver?.id && !learners.includes(s)).map((s) => ({ rank: ORDER_RANK[s.schedule_order] ?? 1, h: weekBlocks.get(s.id) / 2 }));
+    return hs.reduce((sum, lo) => sum + hs.filter((hi) => hi.rank < lo.rank).reduce((a, hi) => a + Math.max(0, lo.h - hi.h), 0), 0);
+  }
+
   // 週六 PT：B組、A組交錯，各組裡離上次上週六最久的先，同樣再照排班順序
   function saturdayRank(s) {
     const group = (g) =>
@@ -921,7 +981,8 @@ function scheduleOnce(input) {
       const halves = new Set(plan.map(([b, id]) => `${id}|${isMorning(b)}`).filter((k) => openHalves.has(k))).size;
       const mainCount = plan.filter(([, id]) => mains(s).includes(id)).length;
       const crowd = plan.reduce((sum, [b, id]) => sum + (occ.get(date)?.get(`${b}|${id}`) || 0), 0);
-      const score = [halves, plan.length, mainCount, -crowd, -blocks[0]];
+      const pairs = !pairAware ? 0 : plan.filter(([b, id]) => !fixed.has(b) && underStaffed(date, id, b)).length;
+      const score = [halves, plan.length, mainCount, pairs, -crowd, -blocks[0]];
       const k = best ? score.findIndex((v, n) => v !== best.score[n]) : -1;
       if (!best || (k !== -1 && score[k] > best.score[k])) best = { plan, score };
     }
@@ -1002,6 +1063,8 @@ function scheduleOnce(input) {
     return false;
   };
   for (let round = 0; round < 30 && tryBalance(); round++);
+  // 人數搭配放在最後：每天重試、整週平均時數都做完才調，不然調好的又被改掉
+  if (input.pairUp && pairPositions.length) for (const d of openDates) pairUp(d);
 
   // ── 提醒
   for (const d of openDates) {
@@ -1025,6 +1088,33 @@ function scheduleOnce(input) {
           message: `${dayLabel(d)} ${p.name} 還差 ${left / 2} 小時（上限 ${total / 2} 小時，排了 ${(total - left) / 2} 小時）`,
         });
       }
+    }
+  }
+  // 人數不夠的時段（連在一起的併成一段），順便算要每段都夠人，這個崗位那天時數至少要設多少
+  for (const d of openDates) {
+    for (const p of pairPositions) {
+      const total = cap.get(`${d}|${p.id}`) || 0;
+      if (total === 0) continue;
+      const k = minStaff(p.id);
+      const W = [...win(p.id, d)].sort((a, b) => a - b);
+      const runs = [];
+      for (const b of W) {
+        const n = occ.get(d)?.get(`${b}|${p.id}`) || 0;
+        if (n >= k) continue;
+        const last = runs[runs.length - 1];
+        if (last && last.end === b && last.n === n && isMorning(b) === isMorning(last.start)) last.end = b + BLOCK;
+        else runs.push({ start: b, end: b + BLOCK, n });
+      }
+      if (runs.length === 0) continue;
+      const need = W.length * k;
+      const left = remaining.get(`${d}|${p.id}`) || 0;
+      const advice = left > 0 ? `這天${p.name}人手本來就不夠（還差 ${left / 2} 小時）` : need > total ? `要每段都 ${k} 人，這天時數至少要設 ${need / 2} 小時（現在 ${total / 2} 小時）` : "時數夠，但排不開，請手動調整";
+      warnings.push({
+        type: "pairing",
+        date: d,
+        positionId: p.id,
+        message: `${dayLabel(d)} ${p.name} ${runs.map((r) => `${fmt(r.start)}-${fmt(r.end)} ${r.n === 0 ? "沒有人" : `只有 ${r.n} 人`}`).join("、")}（設定至少 ${k} 人）：${advice}`,
+      });
     }
   }
   // 車趟的人天天上班，不跟其他 PT 比
@@ -1071,11 +1161,7 @@ function scheduleOnce(input) {
     capByDayPosition: Object.fromEntries([...cap].map(([k, n]) => [k, n / 2])),
     filledByDayPosition: Object.fromEntries([...cap].map(([k, n]) => [k, (n - (remaining.get(k) || 0)) / 2])),
     shortBlocks: openDates.reduce((sum, d) => sum + shortBlocks(d), 0),
-    // 排班順序差距：排序後面的人比前面的人多出來的時數加總
-    orderGap: ptHours.reduce(
-      (sum, lo) => sum + ptHours.filter((hi) => (ORDER_RANK[hi.s.schedule_order] ?? 1) < (ORDER_RANK[lo.s.schedule_order] ?? 1)).reduce((a, hi) => a + Math.max(0, lo.h - hi.h), 0),
-      0,
-    ),
+    orderGap: orderGapNow(),
     // 整週調整用：哪天哪個崗位缺、誰那天有空沒排、誰哪天有上班
     shortCells: openDates.flatMap((d) => shortOf(d).map((p) => ({ date: d, positionId: p.id }))),
     idleCapable: (date, posId) =>
@@ -1169,12 +1255,14 @@ function weekBest(input) {
       extraDaysOff = pick.attemptOff;
     }
   }
-  return best;
+  return { ...best, extraDaysOff };
 }
 
 export function generateHourSchedule(rawInput) {
   const { input, notes } = pickTaskStaff(rawInput);
-  const best = weekBest(input);
+  const week = weekBest(input);
+  // 整週排好後再做一次人數搭配（崗位有設同時至少幾人時）
+  const best = input.positions.some((p) => Number(p.min_staff) >= 2) ? scheduleOnce({ ...input, extraDaysOff: week.extraDaysOff, pairUp: true }) : week;
   const { segments, hoursByStaff, capByDayPosition, filledByDayPosition } = best;
   const warnings = [...notes, ...best.warnings];
   return { segments, warnings, hoursByStaff, capByDayPosition, filledByDayPosition };

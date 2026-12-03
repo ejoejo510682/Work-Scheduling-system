@@ -13,6 +13,7 @@ export type HourPosition = {
   work_windows: [string, string][];
   saturday_windows: [string, string][] | null;
   split_halves: boolean;
+  min_staff: number | null;
   hours_event: number | null;
   hours_monday: number | null;
   hours_tuesday: number | null;
@@ -79,6 +80,7 @@ export function HourPositionsTable({ positions }: { positions: HourPosition[] })
               <th className="px-3 py-2">可以做的時間</th>
               <th className="px-3 py-2 whitespace-nowrap">週六可以做的時間</th>
               <th className="px-3 py-2 whitespace-nowrap">上午、下午都要有人</th>
+              <th className="px-3 py-2 whitespace-nowrap">同時至少幾人</th>
               {HOURS_COLUMNS.map((c) => (
                 <th key={c.key} className="px-3 py-2 whitespace-nowrap">
                   {c.label}（小時）
@@ -98,6 +100,7 @@ export function HourPositionsTable({ positions }: { positions: HourPosition[] })
       <p className="mt-2 text-xs text-zinc-500 dark:text-zinc-400">
         可以做的時間用 30 分鐘為單位、在 8:30-17:30 之間、避開午休 12:30-13:30，好幾段用「、」隔開；週六留空代表跟平日一樣。
         勾「上午、下午都要有人」的崗位，時數會平均分到上午、下午兩邊（可以做的時間只有一邊的日子不分）。時數留空代表還沒設定。
+        「同時至少幾人」：排班時在時數上限內盡量讓每個時段都有這麼多人一起做（例如出貨一個正職搭 PT），做不到的時段在試排頁提醒；留空代表不限。
       </p>
     </section>
   );
@@ -108,6 +111,7 @@ function HourPositionRow({ position }: { position: HourPosition }) {
   const [windowsText, setWindowsText] = useState(formatWindows(position.work_windows));
   const [saturdayText, setSaturdayText] = useState(position.saturday_windows ? formatWindows(position.saturday_windows) : "");
   const [splitHalves, setSplitHalves] = useState(position.split_halves);
+  const [minStaff, setMinStaff] = useState(position.min_staff?.toString() ?? "");
   const [hours, setHours] = useState<Record<HoursKey, string>>({
     hours_event: position.hours_event?.toString() ?? "",
     hours_monday: position.hours_monday?.toString() ?? "",
@@ -132,10 +136,16 @@ function HourPositionRow({ position }: { position: HourPosition }) {
       setMessage({ kind: "error", text: `週六：${saturdayWindows}` });
       return;
     }
+    const minStaffValue = minStaff.trim() === "" ? null : Number(minStaff);
+    if (minStaffValue !== null && (!Number.isInteger(minStaffValue) || minStaffValue < 1 || minStaffValue > 10)) {
+      setMessage({ kind: "error", text: "同時至少幾人要是 1～10 的整數，或留空" });
+      return;
+    }
     const patch: Record<string, unknown> = {
       work_windows: windows,
       saturday_windows: saturdayWindows,
       split_halves: splitHalves,
+      min_staff: minStaffValue,
       gender_restriction: gender || null,
     };
     for (const c of HOURS_COLUMNS) {
@@ -194,6 +204,20 @@ function HourPositionRow({ position }: { position: HourPosition }) {
           checked={splitHalves}
           onChange={(e) => setSplitHalves(e.target.checked)}
           aria-label={`${position.name}上午、下午都要有人`}
+        />
+      </td>
+      <td className="px-3 py-2">
+        <input
+          type="number"
+          min={1}
+          max={10}
+          step={1}
+          inputMode="numeric"
+          value={minStaff}
+          onChange={(e) => setMinStaff(e.target.value)}
+          placeholder="不限"
+          aria-label={`${position.name}同時至少幾人`}
+          className={`${inputClass} w-20`}
         />
       </td>
       {HOURS_COLUMNS.map((c) => (

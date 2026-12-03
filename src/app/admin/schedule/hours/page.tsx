@@ -37,6 +37,7 @@ const WEEKDAYS = ["日", "一", "二", "三", "四", "五", "六"];
 const ORDER_RANK: Record<string, number> = { 優先: 0, 一般: 1, 最後: 2 };
 const WARNING_GROUPS: [string, string][] = [
   ["shortage", "時數不夠／排不進去"],
+  ["pairing", "人數搭配不夠"],
   ["task", "本週任務"],
   ["order", "排班順序"],
   ["surplus", "有空沒工作"],
