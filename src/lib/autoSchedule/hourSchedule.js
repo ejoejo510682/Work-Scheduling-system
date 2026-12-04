@@ -12,7 +12,8 @@
 //      其他崗位都滿了時，只排車趟那一小時也照樣上班
 //   一天裡換到下一個崗位後不再回到前面做過的崗位（不會跳去別的工作半小時又跳回來），一天最多兩個崗位
 //   6. 還有剩的零頭時數：已經上班、還沒到 6 小時的 PT 照排班順序把班往前或往後延長來補
-//   7. 整週排好後，有設「同時至少幾人」的崗位（出貨）再調一次，讓 PT 補到只有一個人的時段
+//   7. 整週排好後，有設「同時至少幾人」的崗位（出貨）再調一次，讓 PT 補到只有一個人的時段，或正職上午、下午做的事對調；
+//      時數不夠整天兩人時，上午、下午各至少 2 小時兩人
 // 週六：1 位正職輪流（離上次上週六最久的先，只在會做週六工作的正職裡輪），那週另外休一個平日
 // （主要崗位沒有別的正職能代的人先不補休）；PT 照 B組、A組交錯、離上次上週六最久的先。
 import { getWeekDates, getWeekdayIndex, isPriorityShippingDay, campaignOn, isHolidayDate } from "./scheduleLogic.js";
@@ -185,12 +186,27 @@ function scheduleOnce(input) {
   const minStaff = (posId) => Math.max(0, Number(posById.get(posId)?.min_staff) || 0);
   const pairPositions = positions.filter((p) => minStaff(p.id) >= 2 && p.included_in_auto_schedule !== false);
   const underStaffed = (date, posId, block) => (occ.get(date)?.get(`${block}|${posId}`) || 0) < minStaff(posId);
-  // 人數不夠的格數：每格差幾人加總（那天這個崗位沒時數不算）
+  // 時數不夠整天都這麼多人時（例如週四、週五出貨 13 小時），上午、下午各至少 2 小時夠人，不要整個半天只有一人
+  // （2026-12-04 Cynthia：時數不加，上下午 2+3 或 3+2）
+  const HALF_PAIR_MIN_BLOCKS = 4;
+  const halfPairTarget = (date, posId, morning) => {
+    const W = [...win(posId, date)];
+    const total = cap.get(`${date}|${posId}`) || 0;
+    if (total >= W.length * minStaff(posId)) return 0;
+    const extra = total - W.length * (minStaff(posId) - 1);
+    return Math.max(0, Math.min(W.filter((b) => isMorning(b) === morning).length, HALF_PAIR_MIN_BLOCKS, Math.floor(extra / 2)));
+  };
+  const halfPaired = (date, posId, morning) => [...win(posId, date)].filter((b) => isMorning(b) === morning && !underStaffed(date, posId, b)).length;
+  const halfPairShort = (date, posId) => [true, false].reduce((n, m) => n + Math.max(0, halfPairTarget(date, posId, m) - halfPaired(date, posId, m)), 0);
+  // 人數不夠的格數：每格差幾人加總（那天這個崗位沒時數不算）；半天不到 2 小時夠人的，差一格算 100
   let pairAware = false; // 只在最後人數搭配時，找班才優先補人不夠的時段（一開始就這樣排會打亂排班順序）
   const pairDeficit = (date) =>
     pairPositions
       .filter((p) => (cap.get(`${date}|${p.id}`) || 0) > 0)
-      .reduce((n, p) => n + [...win(p.id, date)].reduce((m, b) => m + Math.max(0, minStaff(p.id) - (occ.get(date)?.get(`${b}|${p.id}`) || 0)), 0), 0);
+      .reduce(
+        (n, p) => n + 100 * halfPairShort(date, p.id) + [...win(p.id, date)].reduce((m, b) => m + Math.max(0, minStaff(p.id) - (occ.get(date)?.get(`${b}|${p.id}`) || 0)), 0),
+        0,
+      );
   const canDo = (s, posId, date, block, { ignoreRemaining = false, alone = false } = {}) => {
     const p = posById.get(posId);
     if (!p || !win(posId, date).has(block)) return false;
@@ -765,8 +781,15 @@ function scheduleOnce(input) {
       const rs = staff.filter(regular);
       return rs.reduce((n, a) => n + rs.filter((b) => rankOf(b) === rankOf(a)).reduce((m, b) => m + Math.abs(weekBlocks.get(a.id) - weekBlocks.get(b.id)), 0), 0);
     };
-    const state = () => ({ short: shortBlocks(date), orphans: orphans(date), frags: fragments(date).length, deficit: pairDeficit(date), order: orderGapNow(), spread: spread() });
-    const notWorse = (a, b) => a.short <= b.short && a.orphans <= b.orphans && a.frags <= b.frags && a.order <= b.order && a.spread <= b.spread;
+    // 要搭配的崗位為了讓上午、下午都有人，最多可以少排半小時，不算缺（2026-12-04：12/9 出貨時數都排滿了，
+    // 黃盈珊換到上午出貨後，下午多出的半小時沒人能做）
+    const leftAtStart = new Map(pairPositions.map((p) => [p.id, remaining.get(`${date}|${p.id}`) || 0]));
+    const unusedNow = () => pairPositions.map((p) => (remaining.get(`${date}|${p.id}`) || 0) - leftAtStart.get(p.id));
+    const state = () => ({
+      short: shortBlocks(date) - unusedNow().reduce((n, u) => n + Math.max(0, Math.min(1, u)), 0),
+      over: unusedNow().some((u) => u > 1),
+      orphans: orphans(date), frags: fragments(date).length, deficit: pairDeficit(date), order: orderGapNow(), spread: spread() });
+    const notWorse = (a, b) => !a.over && a.short <= b.short && a.orphans <= b.orphans && a.frags <= b.frags && a.order <= b.order && a.spread <= b.spread;
     pairAware = true;
     for (let round = 0; round < 5; round++) {
       const before = state();
@@ -790,25 +813,73 @@ function scheduleOnce(input) {
           restoreDay(date, snap);
         }
       }
+      // 正職上午、下午做的事對調：要搭配的崗位改做人不夠的那半天，另一個工作換到另一半天，再讓一個 PT 重找班補多出來的時數。
+      // 換過去後沒事做的時間空著（2026-12-04 Cynthia：12/10 黃盈珊上午出貨、下午一倉，出貨 9:00 才開始，8:30-9:00 空著）。
+      // 這是為了讓上午、下午都有人搭配，同順序 PT 時數差一點不擋
+      const movable = (s) => cell(date, s.id).size > 0 && !pinnedDay(date, s.id) && !taskOn(s, date);
+      const repairers = staff.filter((x) => regular(x) && (movable(x) || (cell(date, x.id).size === 0 && canWorkToday(x))));
+      for (const f of staff.filter((s) => isFullTime(s) && movable(s))) {
+        for (const p of pairPositions) {
+          for (const half of [true, false]) {
+            const snap = snapshotDay(date);
+            const old = new Map(cell(date, f.id));
+            const mine = [...old].filter(([, id]) => id !== printer?.id).map(([b]) => b);
+            for (const b of mine) unassign(f, date, b);
+            for (const b of mine.filter((b) => isMorning(b) === half).sort((a, b) => a - b)) {
+              if (canDo(f, p.id, date, b) && keepsSequence(f, date, b, p.id)) assign(f, date, b, p.id);
+            }
+            // 另一半天先排，這半天剩下的時間最後補（先補的話會佔掉另一個工作，下午就不能再做）
+            const rest = mine.filter((b) => !cell(date, f.id).has(b)).sort((a, b) => Number(isMorning(a) === half) - Number(isMorning(b) === half) || a - b);
+            for (const b of rest) {
+              const posId = positionOptions(f, date, b, mains(f))[0];
+              if (posId) assign(f, date, b, posId);
+            }
+            const same = old.size === cell(date, f.id).size && [...old].every(([b, id]) => cell(date, f.id).get(b) === id);
+            if (!same) {
+              const flipped = snapshotDay(date);
+              for (const x of [null, ...repairers]) {
+                restoreDay(date, flipped);
+                if (x) {
+                  for (const b of [...cell(date, x.id).keys()]) unassign(x, date, b);
+                  const shift = bestShift(x, date, Math.min(dayMaxBlocks(x), weeklyMaxBlocks(x) - weekBlocks.get(x.id)), false);
+                  if (!shift) continue;
+                  for (const [b, posId] of shift) assign(x, date, b, posId);
+                }
+                const after = state();
+                const ok = !after.over && after.short <= before.short && after.orphans <= before.orphans && after.frags <= before.frags && after.order <= before.order;
+                if (ok && after.deficit < (best?.after.deficit ?? before.deficit)) best = { after, snap: snapshotDay(date), flip: { f, p, half } };
+              }
+            }
+            restoreDay(date, snap);
+          }
+        }
+      }
       if (!best) break;
       restoreDay(date, best.snap);
+      if (best.flip) flips.push({ date, ...best.flip });
     }
     pairAware = false;
+    pairPositions.forEach((p, i) => {
+      if (unusedNow()[i] > 0 && leftAtStart.get(p.id) === 0) pairUnused.add(`${date}|${p.id}`);
+    });
   }
+  const flips = [];
+  const pairUnused = new Set();
 
   // 一人一天做同一個崗位最少 1 小時（2026-11-30 Cynthia：黃依婷最後半小時無包裝看不懂要幹嘛）。印訂單、上午下午都要有人的崗位
   // （箱出貨）、車趟、任務、新人學習、正職不算。只有半小時的人：先讓接著做這個崗位的人多做這半小時；不行就他多做半小時湊成
   // 1 小時，從做同一個崗位、做比較多的人那裡拿；都不行就不排這半小時，寧願空著列為缺
-  function exemptFromMin(s, posId) {
+  // 上午下午都要有人只看那天真的分上午、下午的（無包裝出貨只有週六分，平日只有下午，2026-12-04 Cynthia：12/7 葉翠茹無包裝只排半小時）
+  function exemptFromMin(s, posId, date) {
     const p = posById.get(posId);
-    return isFullTime(s) || s.id === driver?.id || learners.includes(s) || posId === printer?.id || posId === driverPos?.id || !!p?.split_halves || p?.included_in_auto_schedule === false;
+    return isFullTime(s) || s.id === driver?.id || learners.includes(s) || posId === printer?.id || posId === driverPos?.id || (p && splitsHalves(p, date)) || p?.included_in_auto_schedule === false;
   }
   function fragments(date) {
     const out = [];
     for (const s of staff) {
       const byPos = new Map();
       for (const [b, id] of cell(date, s.id)) byPos.set(id, [...(byPos.get(id) || []), b]);
-      for (const [id, bs] of byPos) if (bs.length === 1 && !exemptFromMin(s, id) && !isPinned(date, s.id, bs[0])) out.push({ s, posId: id, b: bs[0] });
+      for (const [id, bs] of byPos) if (bs.length === 1 && !exemptFromMin(s, id, date) && !isPinned(date, s.id, bs[0])) out.push({ s, posId: id, b: bs[0] });
     }
     return out;
   }
@@ -1093,6 +1164,19 @@ function scheduleOnce(input) {
   for (let round = 0; round < 30 && tryBalance(); round++);
   // 人數搭配放在最後：每天重試、整週平均時數都做完才調，不然調好的又被改掉
   if (input.pairUp && pairPositions.length) for (const d of openDates) pairUp(d);
+  for (const { date, f, p, half } of flips) {
+    const idle = availableBlocks(f, date).filter((b) => !cell(date, f.id).has(b));
+    const i = warnings.findIndex((w) => w.type === "surplus" && w.date === date && w.ptId === f.id);
+    if (i >= 0) warnings.splice(i, 1);
+    if (idle.length) {
+      warnings.push({
+        type: "surplus",
+        date,
+        ptId: f.id,
+        message: `${dayLabel(date)} 正職 ${f.name} 有 ${idle.length / 2} 小時沒有工作（${idle.map(fmt).join("、")} 起；${half ? "上午" : "下午"}改做${p.name}，讓上午、下午都有人搭配）`,
+      });
+    }
+  }
 
   // ── 提醒
   for (const d of openDates) {
@@ -1108,7 +1192,14 @@ function scheduleOnce(input) {
           }
         }
       }
-      if (total > 0 && left > 0) {
+      if (left > 0 && pairUnused.has(`${d}|${p.id}`)) {
+        warnings.push({
+          type: "pairing",
+          date: d,
+          positionId: p.id,
+          message: `${dayLabel(d)} ${p.name} 少排 ${left / 2} 小時（上限 ${total / 2} 小時，排了 ${(total - left) / 2} 小時）：為了上午、下午都有 ${minStaff(p.id)} 人搭配，多出來的時間沒人能接`,
+        });
+      } else if (total > 0 && left > 0) {
         warnings.push({
           type: "shortage",
           date: d,
@@ -1136,6 +1227,23 @@ function scheduleOnce(input) {
       if (runs.length === 0) continue;
       const need = W.length * k;
       const left = remaining.get(`${d}|${p.id}`) || 0;
+      // 時數不夠整天都這麼多人：上午、下午各有 2 小時夠人、沒有沒人的時段就好，不提醒
+      if (need > total && left === 0) {
+        const thin = [true, false].filter((m) => halfPaired(d, p.id, m) < halfPairTarget(d, p.id, m));
+        const empty = runs.filter((r) => r.n === 0);
+        if (thin.length === 0 && empty.length === 0) continue;
+        const parts = [
+          ...thin.map((m) => `${m ? "上午" : "下午"} ${k} 人一起做只有 ${halfPaired(d, p.id, m) / 2} 小時`),
+          ...empty.map((r) => `${fmt(r.start)}-${fmt(r.end)} 沒有人`),
+        ];
+        warnings.push({
+          type: "pairing",
+          date: d,
+          positionId: p.id,
+          message: `${dayLabel(d)} ${p.name} ${parts.join("、")}（時數 ${total / 2} 小時不夠整天 ${k} 人，上午、下午各至少要 ${HALF_PAIR_MIN_BLOCKS / 2} 小時 ${k} 人一起做）：排不開，請手動調整`,
+        });
+        continue;
+      }
       const advice = left > 0 ? `這天${p.name}人手本來就不夠（還差 ${left / 2} 小時）` : need > total ? `要每段都 ${k} 人，這天時數至少要設 ${need / 2} 小時（現在 ${total / 2} 小時）` : "時數夠，但排不開，請手動調整";
       warnings.push({
         type: "pairing",
