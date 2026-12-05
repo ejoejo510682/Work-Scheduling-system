@@ -4,7 +4,8 @@
 // 系統依序把人排進格子，排到上限為止：
 //   1. 本週任務（處理批發訂單）指定的人先放
 //   2. 印訂單：內勤（主要崗位是內勤窗口的正職）先印，不行再找會印的正職
-//   3. 正職：主要崗位可以做的時間全部排他，其他時間排到他會做、還沒排滿的崗位
+//   3. 正職：主要崗位可以做的時間全部排他，其他時間排到他會做、還沒排滿的崗位。兩位正職不同時做同一個崗位，
+//      都會做的崗位（出貨）一人上午、一人下午分著帶
 //   4. PT 照排班順序（優先 → 一般 → 最後才排）一個一個排班：一天一段、3～6 小時、整段都要有工作，
 //      先排主要崗位，不夠再支援其他會做的崗位（三級優先）；班跨過午休時午休前後各至少 2 小時
 //   5. 車趟的人週一到週五每天上班（不受每週時數上限）。他的另一個主要崗位（箱出貨）是三級時平日最先排他，
@@ -127,6 +128,10 @@ function scheduleOnce(input) {
   // 重排時正職補空檔不留下 PT 湊不成 3 小時的零頭（例如正職多半小時去做無包裝，剩 2.5 小時沒人能排，2026-11-28）
   let spareFragments = false;
   let boosted = new Set(); // 重排時調成最優先的崗位
+  // 正職不同時做同一個崗位：出貨由正職輪流帶，一人上午、一人下午，讓正職喘口氣（2026-12-05 Cynthia）
+  const fullTimeHalf = new Map(); // `${date}|${ptId}|${posId}` -> true 只做上午、false 只做下午
+  // 正職別的工作都沒得做時（例如王瀞玉出貨換手、無包裝還沒開始的 13:30-14:30），可以跟另一位正職一起做，不要空著（2026-12-05 Cynthia）
+  let fullTimeOverlapOk = false;
   const missingAvail = new Set();
   const availCache = new Map();
   const availableBlocks = (s, date) => {
@@ -219,6 +224,11 @@ function scheduleOnce(input) {
     const lv = level(s.id, posId);
     if (lv < 2) return false;
     if (lv === 2 && !alone && !someoneLevel3At(date, posId, block)) return false;
+    if (isFullTime(s) && p.included_in_auto_schedule !== false && !fullTimeOverlapOk) {
+      const half = fullTimeHalf.get(`${date}|${s.id}|${posId}`);
+      if (half !== undefined && half !== isMorning(block)) return false;
+      if (staff.some((x) => x.id !== s.id && isFullTime(x) && grid.get(`${date}|${x.id}`)?.get(block) === posId)) return false;
+    }
     return true;
   };
   const assign = (s, date, block, posId) => {
@@ -242,14 +252,15 @@ function scheduleOnce(input) {
     return (left / Math.max(1, supply)) * (boosted.has(posId) ? 100 : 1);
   };
   // 一天裡換到下一個崗位後，不再回到前面做過的崗位（不能出貨 → 箱出貨半小時 → 又回出貨，2026-11-27 Cynthia）；
-  // 午休前後做同一個崗位不算。一個人一天最多兩個崗位（印訂單、任務也算，2026-11-27 Cynthia）
+  // 午休前後做同一個崗位不算。一個人一天最多兩個崗位（任務也算，2026-11-27 Cynthia；印訂單不算，
+  // 2026-12-05 Cynthia：王瀞玉印訂單、上午出貨、下午無包裝，出貨下午給黃盈珊帶）
   const MAX_POSITIONS_PER_DAY = 2;
   const keepsSequence = (s, date, block, posId) => {
     const mine = new Map(cell(date, s.id));
     mine.set(block, posId);
     const order = [...mine.entries()].sort((a, b) => a[0] - b[0]).map(([, id]) => id);
     const runs = order.filter((id, i) => i === 0 || order[i - 1] !== id);
-    return new Set(runs).size === runs.length && runs.length <= MAX_POSITIONS_PER_DAY;
+    return new Set(runs).size === runs.length && runs.filter((id) => id !== printer?.id).length <= MAX_POSITIONS_PER_DAY;
   };
   // 這格可以排的崗位，照優先順序：主要崗位（最缺人的先）→ 其他會做的崗位（三級先）
   const positionOptions = (s, date, block, preferred) => {
@@ -403,6 +414,7 @@ function scheduleOnce(input) {
     weekBlocks: new Map(weekBlocks),
     occ: new Map(occ.get(date) || []),
     occ3: new Map(occ3.get(date) || []),
+    half: [...fullTimeHalf].filter(([k]) => k.startsWith(`${date}|`)),
   });
   const restoreDay = (date, snap) => {
     for (const k of [...grid.keys()]) if (k.startsWith(`${date}|`)) grid.delete(k);
@@ -411,6 +423,8 @@ function scheduleOnce(input) {
     for (const [k, v] of snap.weekBlocks) weekBlocks.set(k, v);
     occ.set(date, new Map(snap.occ));
     occ3.set(date, new Map(snap.occ3));
+    for (const k of [...fullTimeHalf.keys()]) if (k.startsWith(`${date}|`)) fullTimeHalf.delete(k);
+    for (const [k, v] of snap.half) fullTimeHalf.set(k, v);
   };
   const shortOf = (date) =>
     positions.filter((p) => p.included_in_auto_schedule !== false && (remaining.get(`${date}|${p.id}`) || 0) > 0);
@@ -461,26 +475,70 @@ function scheduleOnce(input) {
     }
 
     // ── 3. 正職：主要崗位的時間全部排他，其他時間補還沒滿的崗位
-    for (const s of fullTimers) {
-      const avail = availableBlocks(s, date);
-      for (const posId of mains(s)) {
-        for (const b of avail) if (!cell(date, s.id).has(b) && canDo(s, posId, date, b)) assign(s, date, b, posId);
+    let overlap = 0; // 跟另一位正職一起做的格數
+    const placeFullTimers = () => {
+      for (const s of fullTimers) {
+        const avail = availableBlocks(s, date);
+        for (const posId of mains(s)) {
+          for (const b of avail) if (!cell(date, s.id).has(b) && canDo(s, posId, date, b)) assign(s, date, b, posId);
+        }
       }
+      const idleOf = new Map();
+      overlap = 0;
+      for (const s of fullTimers) {
+        const idle = [];
+        for (const b of availableBlocks(s, date)) {
+          if (cell(date, s.id).has(b)) continue;
+          const pick = () =>
+            positionOptions(s, date, b, mains(s)).find((id) => {
+              const left = remaining.get(`${date}|${id}`) - 1;
+              return !spareFragments || left === 0 || left >= PT_MIN_BLOCKS;
+            });
+          let posId = pick();
+          if (!posId) {
+            fullTimeOverlapOk = true;
+            posId = pick();
+            fullTimeOverlapOk = false;
+            if (posId) overlap++;
+          }
+          if (posId) assign(s, date, b, posId);
+          else idle.push(b);
+        }
+        idleOf.set(s.id, idle);
+      }
+      return idleOf;
+    };
+    // 兩位正職都會做的崗位（出貨），一人上午、一人下午分著帶：誰上午誰下午都試，挑正職沒事做的時間最少的
+    const splits = [null];
+    for (const p of positions.filter((q) => q.included_in_auto_schedule !== false && q.id !== printer?.id)) {
+      const w = [...win(p.id, date)];
+      if (!w.some(isMorning) || w.every(isMorning)) continue;
+      const able = fullTimers.filter((s) => level(s.id, p.id) >= 2 && !(officePos && mains(s).includes(officePos.id) && p.id !== officePos.id));
+      for (const a of able) for (const b of able) if (a !== b) splits.push({ p, morning: a, afternoon: b });
     }
+    const setSplit = (split) => {
+      for (const k of [...fullTimeHalf.keys()]) if (k.startsWith(`${date}|`)) fullTimeHalf.delete(k);
+      if (!split) return;
+      fullTimeHalf.set(`${date}|${split.morning.id}|${split.p.id}`, true);
+      fullTimeHalf.set(`${date}|${split.afternoon.id}|${split.p.id}`, false);
+    };
+    const beforeFullTime = splits.length > 1 ? snapshotDay(date) : null;
+    let bestSplit = null;
+    for (const split of splits) {
+      if (beforeFullTime) restoreDay(date, beforeFullTime);
+      setSplit(split);
+      const idle = [...placeFullTimers().values()].reduce((n, l) => n + l.length, 0) + overlap;
+      if (!bestSplit || idle < bestSplit.idle) bestSplit = { split, idle };
+    }
+    if (beforeFullTime) restoreDay(date, beforeFullTime);
+    setSplit(bestSplit.split);
+    const idleOf = placeFullTimers();
     for (const s of fullTimers) {
-      const idle = [];
-      for (const b of availableBlocks(s, date)) {
-        if (cell(date, s.id).has(b)) continue;
-        const posId = positionOptions(s, date, b, mains(s)).find((id) => {
-          const left = remaining.get(`${date}|${id}`) - 1;
-          return !spareFragments || left === 0 || left >= PT_MIN_BLOCKS;
-        });
-        if (posId) assign(s, date, b, posId);
-        else idle.push(b);
-      }
-      if (idle.length) {
-        warnings.push({ type: "surplus", date, ptId: s.id, message: `${dayLabel(date)} 正職 ${s.name} 有 ${idle.length / 2} 小時沒有工作（${idle.map(fmt).join("、")} 起）` });
-      }
+      const idle = idleOf.get(s.id);
+      if (!idle.length) continue;
+      const sp = bestSplit.split;
+      const why = sp && (sp.morning === s || sp.afternoon === s) ? `；${sp.p.name}${sp.morning === s ? "下午" : "上午"}換 ${(sp.morning === s ? sp.afternoon : sp.morning).name} 帶` : "";
+      warnings.push({ type: "surplus", date, ptId: s.id, message: `${dayLabel(date)} 正職 ${s.name} 有 ${idle.length / 2} 小時沒有工作（${idle.map(fmt).join("、")} 起${why}）` });
     }
 
     // ── 4、5. PT 照排班順序，車趟的人（平日）最後
@@ -569,7 +627,7 @@ function scheduleOnce(input) {
     }
     extendPts();
 
-    // ── 5b. 崗位剩不到 3 小時、PT 排不進去，是因為正職補空檔做掉一點：讓正職讓出來，找還沒上班的 PT 排一個完整的班，
+    // ── 5b. 崗位剩不到 3 小時、PT 排不進去，是因為正職補空檔做掉一點：讓正職讓出來改做別的，找還沒上班的 PT 排一個完整的班，
     // 缺的有變少才用（例如正職多半小時去做無包裝，剩 2.5 小時沒人能排，2026-11-28）
     for (const p of positions) {
       const left = remaining.get(`${date}|${p.id}`) || 0;
@@ -593,14 +651,20 @@ function scheduleOnce(input) {
         placed = true;
         break;
       }
-      if (!placed || shortBlocks(date) >= before) {
-        restoreDay(date, snap);
-        continue;
-      }
-      for (const s of new Set(freed.map(([s]) => s))) {
-        const idle = freed.filter(([x]) => x === s).map(([, b]) => b);
-        warnings.push({ type: "surplus", date, ptId: s.id, message: `${dayLabel(date)} 正職 ${s.name} 有 ${idle.length / 2} 小時沒有工作（${idle.map(fmt).join("、")} 起，讓給 PT 排完整的班）` });
-      }
+      // 正職讓出來的時間要換別的工作做，不能空著（2026-12-05 Cynthia 選 B：正職要排滿，寧可少排一位 PT）
+      const refilled =
+        placed &&
+        freed.every(([s, b]) => {
+          let posId = positionOptions(s, date, b, mains(s))[0];
+          if (!posId) {
+            fullTimeOverlapOk = true;
+            posId = positionOptions(s, date, b, mains(s))[0];
+            fullTimeOverlapOk = false;
+          }
+          if (posId) assign(s, date, b, posId);
+          return !!posId;
+        });
+      if (!refilled || shortBlocks(date) >= before) restoreDay(date, snap);
     }
 
     // ── 5c. 崗位還差一點、PT 湊不成班時，請會做的正職把一天最後幾格換過來做，之後 PT 延長班補正職讓出來的崗位
@@ -831,7 +895,12 @@ function scheduleOnce(input) {
             // 另一半天先排，這半天剩下的時間最後補（先補的話會佔掉另一個工作，下午就不能再做）
             const rest = mine.filter((b) => !cell(date, f.id).has(b)).sort((a, b) => Number(isMorning(a) === half) - Number(isMorning(b) === half) || a - b);
             for (const b of rest) {
-              const posId = positionOptions(f, date, b, mains(f))[0];
+              let posId = positionOptions(f, date, b, mains(f))[0];
+              if (!posId) {
+                fullTimeOverlapOk = true;
+                posId = positionOptions(f, date, b, mains(f))[0];
+                fullTimeOverlapOk = false;
+              }
               if (posId) assign(f, date, b, posId);
             }
             const same = old.size === cell(date, f.id).size && [...old].every(([b, id]) => cell(date, f.id).get(b) === id);
