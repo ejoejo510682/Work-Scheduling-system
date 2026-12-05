@@ -5,7 +5,7 @@
 //   1. 本週任務（處理批發訂單）指定的人先放
 //   2. 印訂單：內勤（主要崗位是內勤窗口的正職）先印，不行再找會印的正職
 //   3. 正職：主要崗位可以做的時間全部排他，其他時間排到他會做、還沒排滿的崗位。兩位正職不同時做同一個崗位，
-//      都會做的崗位（出貨）一人上午、一人下午分著帶，每天輪流誰上午
+//      都會做的崗位（出貨）一人上午、一人下午分著帶，每兩天輪流誰上午
 //   4. PT 照排班順序（優先 → 一般 → 最後才排）一個一個排班：一天一段、3～6 小時、整段都要有工作，
 //      先排主要崗位，不夠再支援其他會做的崗位（三級優先）；班跨過午休時午休前後各至少 2 小時
 //   5. 車趟的人週一到週五每天上班（不受每週時數上限）。他的另一個主要崗位（箱出貨）是三級時平日最先排他，
@@ -256,6 +256,7 @@ function scheduleOnce(input) {
   // 2026-12-05 Cynthia：王瀞玉印訂單、上午出貨、下午無包裝，出貨下午給黃盈珊帶）。
   // 正職 9:00 以前做、之後沒再做的也不算（2026-12-05 Cynthia 選乙：黃盈珊上午帶出貨那天 8:30-9:00 先做半小時一倉）
   const MAX_POSITIONS_PER_DAY = 2;
+  const ROTATE_DAYS = 2;
   const FULL_TIME_EARLY_END = toMin("09:00");
   const keepsSequence = (s, date, block, posId) => {
     const mine = new Map(cell(date, s.id));
@@ -547,16 +548,28 @@ function scheduleOnce(input) {
       fullTimeHalf.set(`${date}|${split.afternoon.id}|${split.p.id}`, false);
     };
     const beforeFullTime = splits.length > 1 ? snapshotDay(date) : null;
-    // 一樣少時挑這週前幾天比較少用的排法，兩人每天輪流上午帶、下午帶，三個崗位都輪得到（2026-12-05 Cynthia）
+    // 一樣少時照輪替挑：同一種排法連續做滿 ROTATE_DAYS 天（只算兩人都分著帶的日子）就換另一人上午帶，三個崗位都輪得到
+    // （2026-12-05 Cynthia：每兩天換一次）
     const doesHalf = (d, s, posId, morning) => [...(grid.get(`${d}|${s.id}`) || [])].some(([b, id]) => id === posId && isMorning(b) === morning);
-    const timesUsed = (split) =>
-      split ? openDates.filter((d) => d < date && doesHalf(d, split.morning, split.p.id, true) && doesHalf(d, split.afternoon, split.p.id, false)).length : 0;
+    const rotationRank = (split) => {
+      if (!split) return 0;
+      const did = (d, m, a) => doesHalf(d, m, split.p.id, true) && doesHalf(d, a, split.p.id, false);
+      const seq = openDates
+        .filter((d) => d < date)
+        .map((d) => (did(d, split.morning, split.afternoon) ? "same" : did(d, split.afternoon, split.morning) ? "other" : null))
+        .filter(Boolean);
+      if (!seq.length) return 0;
+      const last = seq[seq.length - 1];
+      let run = 0;
+      while (run < seq.length && seq[seq.length - 1 - run] === last) run++;
+      return (last === "same") === (run < ROTATE_DAYS) ? 0 : 1;
+    };
     let bestSplit = null;
     for (const split of splits) {
       if (beforeFullTime) restoreDay(date, beforeFullTime);
       setSplit(split);
       const idle = [...placeFullTimers(split).values()].reduce((n, l) => n + l.length, 0) + overlap;
-      const used = timesUsed(split);
+      const used = rotationRank(split);
       if (!bestSplit || idle < bestSplit.idle || (idle === bestSplit.idle && split && bestSplit.split && used < bestSplit.used)) bestSplit = { split, idle, used };
     }
     if (beforeFullTime) restoreDay(date, beforeFullTime);
