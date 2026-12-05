@@ -5,7 +5,7 @@
 //   1. 本週任務（處理批發訂單）指定的人先放
 //   2. 印訂單：內勤（主要崗位是內勤窗口的正職）先印，不行再找會印的正職
 //   3. 正職：主要崗位可以做的時間全部排他，其他時間排到他會做、還沒排滿的崗位。兩位正職不同時做同一個崗位，
-//      都會做的崗位（出貨）一人上午、一人下午分著帶
+//      都會做的崗位（出貨）一人上午、一人下午分著帶，每天輪流誰上午
 //   4. PT 照排班順序（優先 → 一般 → 最後才排）一個一個排班：一天一段、3～6 小時、整段都要有工作，
 //      先排主要崗位，不夠再支援其他會做的崗位（三級優先）；班跨過午休時午休前後各至少 2 小時
 //   5. 車趟的人週一到週五每天上班（不受每週時數上限）。他的另一個主要崗位（箱出貨）是三級時平日最先排他，
@@ -253,14 +253,18 @@ function scheduleOnce(input) {
   };
   // 一天裡換到下一個崗位後，不再回到前面做過的崗位（不能出貨 → 箱出貨半小時 → 又回出貨，2026-11-27 Cynthia）；
   // 午休前後做同一個崗位不算。一個人一天最多兩個崗位（任務也算，2026-11-27 Cynthia；印訂單不算，
-  // 2026-12-05 Cynthia：王瀞玉印訂單、上午出貨、下午無包裝，出貨下午給黃盈珊帶）
+  // 2026-12-05 Cynthia：王瀞玉印訂單、上午出貨、下午無包裝，出貨下午給黃盈珊帶）。
+  // 正職 9:00 以前做、之後沒再做的也不算（2026-12-05 Cynthia 選乙：黃盈珊上午帶出貨那天 8:30-9:00 先做半小時一倉）
   const MAX_POSITIONS_PER_DAY = 2;
+  const FULL_TIME_EARLY_END = toMin("09:00");
   const keepsSequence = (s, date, block, posId) => {
     const mine = new Map(cell(date, s.id));
     mine.set(block, posId);
-    const order = [...mine.entries()].sort((a, b) => a[0] - b[0]).map(([, id]) => id);
+    const sorted = [...mine.entries()].sort((a, b) => a[0] - b[0]);
+    const order = sorted.map(([, id]) => id);
     const runs = order.filter((id, i) => i === 0 || order[i - 1] !== id);
-    return new Set(runs).size === runs.length && runs.filter((id) => id !== printer?.id).length <= MAX_POSITIONS_PER_DAY;
+    const earlyOnly = (id) => isFullTime(s) && sorted.every(([b, x]) => x !== id || b < FULL_TIME_EARLY_END);
+    return new Set(runs).size === runs.length && runs.filter((id) => id !== printer?.id && !earlyOnly(id)).length <= MAX_POSITIONS_PER_DAY;
   };
   // 這格可以排的崗位，照優先順序：主要崗位（最缺人的先）→ 其他會做的崗位（三級先）
   const positionOptions = (s, date, block, preferred) => {
@@ -476,8 +480,28 @@ function scheduleOnce(input) {
 
     // ── 3. 正職：主要崗位的時間全部排他，其他時間補還沒滿的崗位
     let overlap = 0; // 跟另一位正職一起做的格數
-    const placeFullTimers = () => {
+    const placeFullTimers = (split) => {
+      // 分著帶的崗位先放，兩人剩下的時間不先排主要崗位，讓上午空著的人從早上一格一格先挑：黃盈珊上午帶出貨那天，
+      // 一倉就是王瀞玉上午做，不會被黃盈珊下午拿走（不管兩人主要崗位怎麼設）
+      let order = fullTimers;
+      if (split) {
+        // 上午帶的人 8:30 先印訂單，下午帶的人一早就能做別的（不然多一個半小時的崗位）
+        for (const b of printer ? win(printer.id, date) : []) {
+          if (cell(date, split.afternoon.id).get(b) !== printer.id || cell(date, split.morning.id).has(b)) continue;
+          if (!availableBlocks(split.morning, date).includes(b) || level(split.morning.id, printer.id) < 2) continue;
+          cell(date, split.afternoon.id).delete(b);
+          occAdd(split.afternoon, date, b, printer.id, -1);
+          weekBlocks.set(split.afternoon.id, weekBlocks.get(split.afternoon.id) - 1);
+          remaining.set(`${date}|${printer.id}`, remaining.get(`${date}|${printer.id}`) + 1);
+          assign(split.morning, date, b, printer.id);
+        }
+        for (const s of [split.morning, split.afternoon]) {
+          for (const b of availableBlocks(s, date)) if (!cell(date, s.id).has(b) && canDo(s, split.p.id, date, b)) assign(s, date, b, split.p.id);
+        }
+        order = [split.afternoon, split.morning, ...fullTimers.filter((s) => s !== split.morning && s !== split.afternoon)];
+      }
       for (const s of fullTimers) {
+        if (split && (s === split.morning || s === split.afternoon)) continue;
         const avail = availableBlocks(s, date);
         for (const posId of mains(s)) {
           for (const b of avail) if (!cell(date, s.id).has(b) && canDo(s, posId, date, b)) assign(s, date, b, posId);
@@ -485,7 +509,7 @@ function scheduleOnce(input) {
       }
       const idleOf = new Map();
       overlap = 0;
-      for (const s of fullTimers) {
+      for (const s of order) {
         const idle = [];
         for (const b of availableBlocks(s, date)) {
           if (cell(date, s.id).has(b)) continue;
@@ -523,16 +547,21 @@ function scheduleOnce(input) {
       fullTimeHalf.set(`${date}|${split.afternoon.id}|${split.p.id}`, false);
     };
     const beforeFullTime = splits.length > 1 ? snapshotDay(date) : null;
+    // 一樣少時挑這週前幾天比較少用的排法，兩人每天輪流上午帶、下午帶，三個崗位都輪得到（2026-12-05 Cynthia）
+    const doesHalf = (d, s, posId, morning) => [...(grid.get(`${d}|${s.id}`) || [])].some(([b, id]) => id === posId && isMorning(b) === morning);
+    const timesUsed = (split) =>
+      split ? openDates.filter((d) => d < date && doesHalf(d, split.morning, split.p.id, true) && doesHalf(d, split.afternoon, split.p.id, false)).length : 0;
     let bestSplit = null;
     for (const split of splits) {
       if (beforeFullTime) restoreDay(date, beforeFullTime);
       setSplit(split);
-      const idle = [...placeFullTimers().values()].reduce((n, l) => n + l.length, 0) + overlap;
-      if (!bestSplit || idle < bestSplit.idle) bestSplit = { split, idle };
+      const idle = [...placeFullTimers(split).values()].reduce((n, l) => n + l.length, 0) + overlap;
+      const used = timesUsed(split);
+      if (!bestSplit || idle < bestSplit.idle || (idle === bestSplit.idle && split && bestSplit.split && used < bestSplit.used)) bestSplit = { split, idle, used };
     }
     if (beforeFullTime) restoreDay(date, beforeFullTime);
     setSplit(bestSplit.split);
-    const idleOf = placeFullTimers();
+    const idleOf = placeFullTimers(bestSplit.split);
     for (const s of fullTimers) {
       const idle = idleOf.get(s.id);
       if (!idle.length) continue;
@@ -891,6 +920,12 @@ function scheduleOnce(input) {
             for (const b of mine) unassign(f, date, b);
             for (const b of mine.filter((b) => isMorning(b) === half).sort((a, b) => a - b)) {
               if (canDo(f, p.id, date, b) && keepsSequence(f, date, b, p.id)) assign(f, date, b, p.id);
+            }
+            // 這半天輪另一位正職帶時換不過去，只會把原本的工作打散、多出空檔，不算對調
+            const halfCount = (m) => [...m].filter(([b, id]) => id === p.id && isMorning(b) === half).length;
+            if (halfCount(cell(date, f.id)) <= halfCount(old)) {
+              restoreDay(date, snap);
+              continue;
             }
             // 另一半天先排，這半天剩下的時間最後補（先補的話會佔掉另一個工作，下午就不能再做）
             const rest = mine.filter((b) => !cell(date, f.id).has(b)).sort((a, b) => Number(isMorning(a) === half) - Number(isMorning(b) === half) || a - b);
