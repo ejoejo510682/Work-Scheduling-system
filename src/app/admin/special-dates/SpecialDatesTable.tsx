@@ -18,6 +18,7 @@ const typeStyles: Record<SpecialDateType, string> = {
   電商檔期: "bg-amber-100 text-amber-800 dark:bg-amber-900 dark:text-amber-300",
   出貨優先日: "bg-sky-100 text-sky-700 dark:bg-sky-900 dark:text-sky-300",
   "颱風假／臨時停班": "bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-400",
+  當一般日: "bg-zinc-100 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300",
 };
 
 export function SpecialDatesTable({ initialSpecialDates }: { initialSpecialDates: SpecialDate[] }) {

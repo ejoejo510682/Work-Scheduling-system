@@ -17,7 +17,7 @@
 //      時數不夠整天兩人時，上午、下午各至少 2 小時兩人
 // 週六：1 位正職輪流（離上次上週六最久的先，只在會做週六工作的正職裡輪），那週另外休一個平日
 // （主要崗位沒有別的正職能代的人先不補休）；PT 照 B組、A組交錯、離上次上週六最久的先。
-import { getWeekDates, getWeekdayIndex, isPriorityShippingDay, campaignOn, isHolidayDate } from "./scheduleLogic.js";
+import { getWeekDates, getWeekdayIndex, isPriorityShippingDay, campaignOn, isNormalDay, isHolidayDate } from "./scheduleLogic.js";
 
 const toMin = (t) => Number(t.split(":")[0]) * 60 + Number(t.split(":")[1]);
 const fmt = (m) => `${Math.floor(m / 60)}:${String(m % 60).padStart(2, "0")}`;
@@ -61,7 +61,7 @@ const OLD_SLOT_TIMES = {
 function hoursKey(date, specialDates) {
   const wd = getWeekdayIndex(date);
   // 週六碰到電商檔期照檔期時數、平日的工作時段排（雙12 週六就出貨，2026-11-30 Cynthia）；下週一照舊順延加人
-  if (wd === 5) return campaignOn(date, specialDates) ? "hours_event" : "hours_saturday";
+  if (wd === 5) return campaignOn(date, specialDates) && !isNormalDay(date, specialDates) ? "hours_event" : "hours_saturday";
   if (isPriorityShippingDay(date, specialDates).isPriority) return "hours_event";
   return ["hours_monday", "hours_tuesday", "hours_wednesday", "hours_thursday", "hours_friday"][wd];
 }
@@ -81,7 +81,7 @@ function scheduleOnce(input) {
   const weekdayWindow = new Map(positions.map((p) => [p.id, new Set(windowBlocks(p, false))]));
   const saturdayWindow = new Map(positions.map((p) => [p.id, new Set(windowBlocks(p, true))]));
   // 每格都會查，先算好哪天是週六，不然光算星期幾就佔掉三成時間
-  const saturdayDates = new Set(weekDates.filter((d) => getWeekdayIndex(d) === 5 && !campaignOn(d, input.specialDates)));
+  const saturdayDates = new Set(weekDates.filter((d) => getWeekdayIndex(d) === 5 && !(campaignOn(d, input.specialDates) && !isNormalDay(d, input.specialDates))));
   const win = (posId, date) => (saturdayDates.has(date) ? saturdayWindow : weekdayWindow).get(posId);
   const staff = input.staff.filter((s) => s.is_active);
   const staffById = new Map(staff.map((s) => [s.id, s]));

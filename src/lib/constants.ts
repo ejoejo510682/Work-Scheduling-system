@@ -35,7 +35,8 @@ export type EmploymentType = (typeof EMPLOYMENT_TYPES)[number];
 // 排班時的提醒門檻：一個人一週上班超過這個天數就顯示警示（不是硬性擋下，排班人員可以自己判斷）
 export const MAX_DAYS_PER_WEEK = 4;
 
-export const SPECIAL_DATE_TYPES = ["國定假日", "電商檔期", "出貨優先日", "颱風假／臨時停班"] as const;
+// 當一般日：自動算的檔期、順延的檔期、連假後加人都不算（2026-12-10 Cynthia）
+export const SPECIAL_DATE_TYPES = ["國定假日", "電商檔期", "出貨優先日", "颱風假／臨時停班", "當一般日"] as const;
 
 export type SpecialDateType = (typeof SPECIAL_DATE_TYPES)[number];
 

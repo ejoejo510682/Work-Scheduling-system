@@ -132,6 +132,11 @@ function holidayRunEndingBefore(dateStr, specialDates) {
   return { start: days[0], end: days[days.length - 1], length: days.length, rows };
 }
 
+// 假日與檔期登記「當一般日」：這天不管是檔期、週末順延過來的檔期還是連假後，都照一般日子排（2026-12-10 Cynthia 選 A）
+function isNormalDay(dateStr, specialDates) {
+  return specialDates.some((s) => s.date === dateStr && s.type === "當一般日");
+}
+
 // 這天本身的檔期理由（規律或 special_dates 的電商檔期列），沒有回傳 null
 function campaignOn(dateStr, specialDates) {
   const row = specialDates.find((s) => s.date === dateStr && s.type === "電商檔期");
@@ -149,6 +154,7 @@ function isPriorityShippingDay(dateStr, specialDates) {
   const none = (nonWorking) => ({ isPriority: false, reason: null, extraHeadcount: 0, nonWorking, springFestival: false, isFirstAfterRun: false, isSecondAfterRun: false, fullExtra: false });
   if (!isWorkingDay(dateStr, specialDates)) return none(true);
   if (!isWorkingWeekday(dateStr, specialDates)) return none(false); // 一般週六照常上班，但不是出貨優先日
+  if (isNormalDay(dateStr, specialDates)) return none(false);
 
   const reasons = [];
   let springFestival = false;
@@ -3146,4 +3152,4 @@ function checkWeekSchedule(input) {
   return { warnings, idleByDate };
 }
 
-export { generateWeekSchedule, checkWeekSchedule, isPriorityShippingDay, campaignOn, getWeekDates, getWeekdayIndex, isHolidayDate };
+export { generateWeekSchedule, checkWeekSchedule, isPriorityShippingDay, campaignOn, isNormalDay, getWeekDates, getWeekdayIndex, isHolidayDate };

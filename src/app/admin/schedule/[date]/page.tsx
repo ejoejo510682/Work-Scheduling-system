@@ -51,7 +51,7 @@ export default async function ScheduleDayPage({
     supabase.from("special_dates").select("name, type").eq("date", date),
   ]);
 
-  const campaignLabel = ecommerceCampaignLabel(date);
+  const campaignLabel = (specialDates ?? []).some((sd) => sd.type === "當一般日") ? null : ecommerceCampaignLabel(date);
   const hasReminder = (specialDates ?? []).length > 0 || campaignLabel;
 
   return (

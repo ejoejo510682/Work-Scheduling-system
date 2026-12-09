@@ -45,7 +45,7 @@ export default async function SchedulePage({
   const snapshot = run?.status === "success" ? (run.special_dates as SpecialDateRow[]) : null;
   const dayInfos = buildDayInfos(monday, input.specialDates, snapshot).map((d) => ({
     ...d,
-    campaign: ecommerceCampaignLabel(d.date),
+    campaign: input.specialDates.some((s) => s.date === d.date && s.type === "當一般日") ? null : ecommerceCampaignLabel(d.date),
   }));
   // 這週還沒排班時不檢查，不然每一格都會顯示缺人
   const check = rows.length > 0 ? checkWeekSchedule(input) : { warnings: [], idleByDate: {} };
