@@ -945,6 +945,7 @@ function scheduleOnce(input) {
     extendPts();
 
     fixFragments(date);
+    regrow(date);
     smoothHandoffs(date);
   }
 
@@ -1055,6 +1056,85 @@ function scheduleOnce(input) {
   }
   const flips = [];
   const pairUnused = new Set();
+
+  // 零頭拿掉後那個人的班變短了，崗位還缺人時，接著他原本的崗位把班延長回來，不會再多出零頭
+  // （2026-12-10 Cynthia：12/14 出貨還缺 7 小時，葉翠茹 8:30 半小時一倉被拿掉後只剩 5.5 小時）
+  function regrow(date) {
+    for (const s of staff) {
+      if (isFullTime(s) || s.id === driver?.id || learners.includes(s)) continue;
+      const mine = cell(date, s.id);
+      const avail = availableBlocks(s, date);
+      let grew = mine.size > 0;
+      while (grew && mine.size < dayMaxBlocks(s)) {
+        grew = false;
+        const bs = [...mine.keys()].sort((a, b) => a - b);
+        const ends = [
+          [ALL_BLOCKS[ALL_BLOCKS.indexOf(bs[bs.length - 1]) + 1], bs[bs.length - 1]],
+          [ALL_BLOCKS[ALL_BLOCKS.indexOf(bs[0]) - 1], bs[0]],
+        ];
+        for (const [b, next] of ends) {
+          const posId = mine.get(next);
+          if (b === undefined || !avail.includes(b) || isPinned(date, s.id, next) || posById.get(posId)?.included_in_auto_schedule === false) continue;
+          if (!lunchOk([...bs, b]) || !canDo(s, posId, date, b) || !keepsSequence(s, date, b, posId)) continue;
+          assign(s, date, b, posId);
+          grew = true;
+          break;
+        }
+      }
+    }
+  }
+
+  // 無包裝出貨盡量集中給一個人做（2026-12-10 Cynthia）：兩個人分著做時，把一個人的無包裝整段換給另一個人，
+  // 另一個人那段時間原本做的事換回來給他，兩人時數都不變。每個崗位都不能缺更多，做到 17:30、搭配、零頭、二級沒三級陪、
+  // 換人接手中間空一段都不能變差
+  function concentrateTail(date) {
+    if (!tailPos || !(cap.get(k2(date, tailPos.id)) > 0)) return;
+    const W = [...win(tailPos.id, date)];
+    const doers = () => staff.filter((x) => W.some((b) => cell(date, x.id).get(b) === tailPos.id));
+    const seqOk = (x) => {
+      const [first] = cell(date, x.id);
+      return !first || keepsSequence(x, date, first[0], first[1]);
+    };
+    const state = () => ({ people: doers().length, gap: tailGap(date), short: positions.map((p) => remaining.get(k2(date, p.id)) || 0), pair: pairDeficit(date), frags: fragments(date).length, orphans: orphans(date), handoffs: positions.reduce((n, p) => n + handoffGaps(date, p.id), 0) });
+    for (let round = 0; round < 5; round++) {
+      const before = state();
+      if (before.people <= 1) return;
+      let done = false;
+      for (const a of doers()) {
+        const mine = W.filter((b) => cell(date, a.id).get(b) === tailPos.id);
+        if (mine.some((b) => isPinned(date, a.id, b))) continue;
+        for (const c of doers().filter((x) => x !== a)) {
+          const theirs = mine.map((b) => cell(date, c.id).get(b));
+          if (theirs.some((q, i) => !q || q === tailPos.id || q === printer?.id || posById.get(q)?.included_in_auto_schedule === false || isPinned(date, c.id, mine[i]))) continue;
+          const snap = snapshotDay(date);
+          for (const b of mine) unassign(a, date, b);
+          for (const b of mine) unassign(c, date, b);
+          let ok = true;
+          mine.forEach((b, i) => {
+            if ((ok = ok && canDo(a, theirs[i], date, b, { ignoreRemaining: true }))) assign(a, date, b, theirs[i]);
+          });
+          for (const b of mine) if ((ok = ok && canDo(c, tailPos.id, date, b, { ignoreRemaining: true }))) assign(c, date, b, tailPos.id);
+          const after = ok && seqOk(a) && seqOk(c) ? state() : null;
+          if (
+            after &&
+            after.people < before.people &&
+            after.gap <= before.gap &&
+            after.short.every((n, j) => n <= before.short[j]) &&
+            after.pair <= before.pair &&
+            after.frags <= before.frags &&
+            after.orphans <= before.orphans &&
+            after.handoffs <= before.handoffs
+          ) {
+            done = true;
+            break;
+          }
+          restoreDay(date, snap);
+        }
+        if (done) break;
+      }
+      if (!done) return;
+    }
+  }
 
   function tailFill(date) {
     if (!tailPos || date === saturday || !(cap.get(k2(date, tailPos.id)) > 0)) return;
@@ -1438,6 +1518,7 @@ function scheduleOnce(input) {
   // 人數搭配放在最後：每天重試、整週平均時數都做完才調，不然調好的又被改掉
   if (input.pairUp && pairPositions.length) for (const d of openDates) pairUp(d);
   if (input.pairUp) for (const d of openDates) tailFill(d);
+  if (input.pairUp) for (const d of openDates) concentrateTail(d);
   for (const { date, f, p, half } of flips) {
     const idle = availableBlocks(f, date).filter((b) => !cell(date, f.id).has(b));
     const i = warnings.findIndex((w) => w.type === "surplus" && w.date === date && w.ptId === f.id);
