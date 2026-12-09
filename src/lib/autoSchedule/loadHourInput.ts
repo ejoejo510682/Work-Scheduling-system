@@ -5,7 +5,7 @@ import { addDays } from "@/lib/date";
 export async function loadHourScheduleInput(supabase: SupabaseClient, monday: string) {
   const sunday = addDays(monday, 6);
   const pastSaturdays = Array.from({ length: 8 }, (_, i) => addDays(monday, -2 - 7 * i));
-  const [positions, oldPositions, staff, abilities, availability, specialDates, pastSchedule, requests, overrides] = await Promise.all([
+  const [positions, oldPositions, staff, abilities, availability, specialDates, pastSchedule, requests, overrides, dayOffs] = await Promise.all([
     supabase
       .from("positions")
       .select("id, name, is_active, sort_order, included_in_auto_schedule, gender_restriction, work_windows, saturday_windows, split_halves, min_staff, hours_event, hours_monday, hours_tuesday, hours_wednesday, hours_thursday, hours_friday, hours_saturday")
@@ -31,6 +31,7 @@ export async function loadHourScheduleInput(supabase: SupabaseClient, monday: st
       .lte("date", sunday)
       .order("date")
       .order("start_time"),
+    supabase.from("hour_schedule_day_offs").select("id, date, pt_id").gte("date", monday).lte("date", sunday),
   ]);
   const oldName = new Map((oldPositions.data ?? []).map((p) => [p.id, p.name]));
   return {
@@ -50,5 +51,6 @@ export async function loadHourScheduleInput(supabase: SupabaseClient, monday: st
       pt_ids: ((r.task_request_staff as { pt_id: string }[] | null) ?? []).map((x) => x.pt_id),
     })),
     overrides: overrides.data ?? [],
+    dayOffs: dayOffs.data ?? [],
   };
 }

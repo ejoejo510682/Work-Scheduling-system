@@ -6,6 +6,7 @@ import { loadHourScheduleInput } from "@/lib/autoSchedule/loadHourInput";
 import { generateHourSchedule } from "@/lib/autoSchedule/hourSchedule";
 import { LightModeToggle } from "./LightModeToggle";
 import { OverridesPanel } from "./OverridesPanel";
+import { DayOffPanel } from "./DayOffPanel";
 
 // 新版排班（時數制）試排頁：每次打開都照目前的設定重新試排，不存檔、不影響現在的班表
 type Segment = { date: string; pt_id: string; position_id: string; start: string; end: string };
@@ -66,6 +67,7 @@ export default async function HourSchedulePreviewPage({ searchParams }: { search
     hoursByStaff: Record<string, number>;
     capByDayPosition: Record<string, number>;
     filledByDayPosition: Record<string, number>;
+    saturdayDuty: { ptId: string; offDate: string | null } | null;
   };
 
   const positions = input.positions.filter((p) => p.is_active !== false);
@@ -73,6 +75,8 @@ export default async function HourSchedulePreviewPage({ searchParams }: { search
   const staff = input.staff.filter((s) => s.is_active);
   const days = [...new Set(Object.keys(result.capByDayPosition).map((k) => k.split("|")[0]))].sort();
   const hours = (id: string) => result.hoursByStaff[id] ?? 0;
+  const dutyPerson = staff.find((s) => s.id === result.saturdayDuty?.ptId);
+  const weekdays = days.filter((d) => new Date(`${d}T00:00:00`).getDay() !== 6);
   const total = (type: string) => staff.filter((s) => s.employment_type === type).reduce((sum, s) => sum + hours(s.id), 0);
   const people = [...staff].sort(
     (a, b) =>
@@ -120,6 +124,15 @@ export default async function HourSchedulePreviewPage({ searchParams }: { search
           </span>
         ))}
       </div>
+
+      {dutyPerson && (
+        <DayOffPanel
+          weekdays={weekdays}
+          person={{ id: dutyPerson.id, name: dutyPerson.name }}
+          offDate={result.saturdayDuty?.offDate ?? null}
+          chosen={input.dayOffs}
+        />
+      )}
 
       <OverridesPanel
         days={days}
