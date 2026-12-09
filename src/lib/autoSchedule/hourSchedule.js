@@ -25,6 +25,15 @@ const BLOCK = 30;
 const MORNING_BLOCKS = Array.from({ length: 8 }, (_, i) => toMin("08:30") + i * BLOCK);
 const AFTERNOON_BLOCKS = Array.from({ length: 8 }, (_, i) => toMin("13:30") + i * BLOCK);
 const ALL_BLOCKS = [...MORNING_BLOCKS, ...AFTERNOON_BLOCKS];
+// 「日期|崗位」「格子|崗位」這種 key 每次排班要組幾百萬次，記住組好的字串重複用（字串一樣，只是不用重組）
+const keyCache = new Map();
+function k2(a, b) {
+  let m = keyCache.get(a);
+  if (!m) keyCache.set(a, (m = new Map()));
+  let k = m.get(b);
+  if (k === undefined) m.set(b, (k = `${a}|${b}`));
+  return k;
+}
 const RANGE_BLOCKS = { 全天: ALL_BLOCKS, 只上午: MORNING_BLOCKS, 只下午: AFTERNOON_BLOCKS, 全天休假: [] };
 const PT_MIN_BLOCKS = 6; // 3 小時
 const PT_MAX_BLOCKS = 12; // 6 小時
@@ -82,11 +91,16 @@ function scheduleOnce(input) {
     levelMap.get(a.pt_id).set(a.position_id, a.level);
   }
   const level = (ptId, posId) => levelMap.get(ptId)?.get(posId) ?? 1;
-  const availMap = new Map(input.availability.map((a) => [`${a.pt_id}|${a.date}`, a]));
+  const availMap = new Map(input.availability.map((a) => [k2(a.pt_id, a.date), a]));
   const isFullTime = (s) => s.employment_type === "正職";
+  const fullTimers = staff.filter(isFullTime);
   // PT 每週不設上限（2026-11-28 Cynthia：時數由崗位上限決定，不限每人每週幾小時）
   const weeklyMaxBlocks = () => Infinity;
-  const mains = (s) => (s.main_position_ids || []).filter((id) => posById.has(id));
+  const mainsMemo = new Map();
+  const mains = (s) => {
+    if (!mainsMemo.has(s.id)) mainsMemo.set(s.id, (s.main_position_ids || []).filter((id) => posById.has(id)));
+    return mainsMemo.get(s.id);
+  };
   const printer = positions.find((p) => p.name === "印訂單");
   const driverPos = positions.find((p) => p.name === "車趟");
   const officePos = positions.find((p) => p.name === "內勤窗口");
@@ -105,14 +119,23 @@ function scheduleOnce(input) {
   const dayLabel = (d) => `${d.slice(5).replace("-", "/")}（${WEEKDAY_NAMES[getWeekdayIndex(d)]}）`;
 
   // 狀態：每人每天每格排了什麼崗位、每個崗位每天還剩幾格可以排、每人本週排了幾格
-  const grid = new Map(); // `${date}|${ptId}` -> Map(block -> posId)
-  const remaining = new Map(); // `${date}|${posId}` -> 格數
+  const grid = new Map(); // k2(date, ptId) -> Map(block -> posId)
+  const remaining = new Map(); // k2(date, posId) -> 格數
   const cap = new Map();
   const weekBlocks = new Map(staff.map((s) => [s.id, 0]));
+  // 每格都會查好幾次，先照日期、人分兩層記住，不用每次組字串查（restoreDay 換掉那天的資料時要清掉）
+  const cellCache = new Map(); // date -> Map(ptId -> 同一個 Map)
   const cell = (date, ptId) => {
-    const k = `${date}|${ptId}`;
-    if (!grid.has(k)) grid.set(k, new Map());
-    return grid.get(k);
+    let byPt = cellCache.get(date);
+    if (!byPt) cellCache.set(date, (byPt = new Map()));
+    let m = byPt.get(ptId);
+    if (!m) {
+      const k = k2(date, ptId);
+      m = grid.get(k);
+      if (!m) grid.set(k, (m = new Map()));
+      byPt.set(ptId, m);
+    }
+    return m;
   };
   for (const d of openDates) {
     for (const p of positions) {
@@ -120,8 +143,8 @@ function scheduleOnce(input) {
       // 檔期週六：「週六時數」填 0 的崗位照樣不做，空白才照檔期時數（箱出貨週六不做，2026-12-02 Cynthia）
       const saturdayOff = key === "hours_event" && getWeekdayIndex(d) === 5 && p.hours_saturday != null && Number(p.hours_saturday) === 0;
       const blocks = saturdayOff ? 0 : Math.floor(Number(p[key] ?? 0) * 2);
-      remaining.set(`${d}|${p.id}`, blocks);
-      cap.set(`${d}|${p.id}`, blocks);
+      remaining.set(k2(d, p.id), blocks);
+      cap.set(k2(d, p.id), blocks);
     }
   }
 
@@ -135,13 +158,13 @@ function scheduleOnce(input) {
   const missingAvail = new Set();
   const availCache = new Map();
   const availableBlocks = (s, date) => {
-    const k = `${s.id}|${date}`;
+    const k = k2(s.id, date);
     if (availCache.has(k)) return availCache.get(k);
     let blocks;
     if (extraOff.has(k)) blocks = [];
     else {
       const a = availMap.get(k);
-      if (!a) missingAvail.add(`${s.name}|${date}`);
+      if (!a) missingAvail.add(k2(s.name, date));
       // 「自己填時間」只排那段時間裡（例如新人 10:30-11:30 才來，2026-11-29 Cynthia）
       if (a?.start_time && a.range !== "全天休假") blocks = ALL_BLOCKS.filter((b) => b >= toMin(a.start_time) && b + BLOCK <= toMin(a.end_time));
       else blocks = RANGE_BLOCKS[a?.range ?? "全天"] ?? [];
@@ -152,19 +175,19 @@ function scheduleOnce(input) {
   const onLeave = (s, date) => availableBlocks(s, date).length === 0;
   // 本人登記的可上班時間（不管整週調整時試著不排的日子）
   const registeredBlocks = (s, date) => {
-    const a = availMap.get(`${s.id}|${date}`);
+    const a = availMap.get(k2(s.id, date));
     return a?.start_time && a.range !== "全天休假" ? ALL_BLOCKS.filter((b) => b >= toMin(a.start_time) && b + BLOCK <= toMin(a.end_time)) : (RANGE_BLOCKS[a?.range ?? "全天"] ?? []);
   };
 
   // 每天每格每個崗位排了幾個人（另外記三級的人數），邊排邊記，不用每次重算
-  const occ = new Map(); // date -> Map(`${block}|${posId}` -> 人數)
+  const occ = new Map(); // date -> Map(k2(block, posId) -> 人數)
   const occ3 = new Map();
   const dayMap = (m, date) => {
     if (!m.has(date)) m.set(date, new Map());
     return m.get(date);
   };
   const occAdd = (s, date, block, posId, delta) => {
-    const k = `${block}|${posId}`;
+    const k = k2(block, posId);
     const a = dayMap(occ, date);
     a.set(k, (a.get(k) || 0) + delta);
     if (level(s.id, posId) === 3) {
@@ -174,29 +197,47 @@ function scheduleOnce(input) {
   };
   // 「上午、下午都要有人」的崗位：不用平分，但某一邊還沒人時，要留至少半小時給那一邊（2026-11-28 箱出貨）
   const isMorning = (b) => b < LUNCH_START;
-  const splitsHalves = (p, date) => {
-    const w = [...win(p.id, date)];
-    return !!p.split_halves && w.some(isMorning) && w.some((b) => !isMorning(b));
+  // 每格都會查，先照崗位、平日／週六把上午、下午的格子分好
+  const halfKeys = new Map(); // date -> posId -> [上午格子的 key, 下午格子的 key]
+  const halvesOf = (posId, date) => {
+    let byPos = halfKeys.get(date);
+    if (!byPos) halfKeys.set(date, (byPos = new Map()));
+    let h = byPos.get(posId);
+    if (!h) {
+      const w = [...win(posId, date)];
+      byPos.set(posId, (h = [w.filter(isMorning).map((b) => k2(b, posId)), w.filter((b) => !isMorning(b)).map((b) => k2(b, posId))]));
+    }
+    return h;
   };
-  const halfUsed = (p, date, morning) =>
-    [...win(p.id, date)].filter((b) => isMorning(b) === morning).reduce((sum, b) => sum + (occ.get(date)?.get(`${b}|${p.id}`) || 0), 0);
-  const needsBothHalves = (p, date) => splitsHalves(p, date) && (cap.get(`${date}|${p.id}`) || 0) >= 2;
+  const splitsHalves = (p, date) => {
+    if (!p.split_halves) return false;
+    const [am, pm] = halvesOf(p.id, date);
+    return am.length > 0 && pm.length > 0;
+  };
+  const halfUsed = (p, date, morning) => {
+    const day = occ.get(date);
+    if (!day) return 0;
+    let sum = 0;
+    for (const k of halvesOf(p.id, date)[morning ? 0 : 1]) sum += day.get(k) || 0;
+    return sum;
+  };
+  const needsBothHalves = (p, date) => splitsHalves(p, date) && (cap.get(k2(date, p.id)) || 0) >= 2;
   const halfHasRoom = (p, date, block) => {
     if (!needsBothHalves(p, date)) return true;
     const other = halfUsed(p, date, !isMorning(block));
-    return halfUsed(p, date, isMorning(block)) + other < cap.get(`${date}|${p.id}`) - (other === 0 ? 1 : 0);
+    return halfUsed(p, date, isMorning(block)) + other < cap.get(k2(date, p.id)) - (other === 0 ? 1 : 0);
   };
-  const someoneLevel3At = (date, posId, block) => (occ3.get(date)?.get(`${block}|${posId}`) || 0) > 0;
+  const someoneLevel3At = (date, posId, block) => (occ3.get(date)?.get(k2(block, posId)) || 0) > 0;
   // 崗位設「同時至少幾人」：在時數上限內盡量讓每個時段都有這麼多人一起做（2026-12-03 Cynthia：出貨一個正職搭 PT，不要一個人做）
   const minStaff = (posId) => Math.max(0, Number(posById.get(posId)?.min_staff) || 0);
   const pairPositions = positions.filter((p) => minStaff(p.id) >= 2 && p.included_in_auto_schedule !== false);
-  const underStaffed = (date, posId, block) => (occ.get(date)?.get(`${block}|${posId}`) || 0) < minStaff(posId);
+  const underStaffed = (date, posId, block) => (occ.get(date)?.get(k2(block, posId)) || 0) < minStaff(posId);
   // 時數不夠整天都這麼多人時（例如週四、週五出貨 13 小時），上午、下午各至少 2 小時夠人，不要整個半天只有一人
   // （2026-12-04 Cynthia：時數不加，上下午 2+3 或 3+2）
   const HALF_PAIR_MIN_BLOCKS = 4;
   const halfPairTarget = (date, posId, morning) => {
     const W = [...win(posId, date)];
-    const total = cap.get(`${date}|${posId}`) || 0;
+    const total = cap.get(k2(date, posId)) || 0;
     if (total >= W.length * minStaff(posId)) return 0;
     const extra = total - W.length * (minStaff(posId) - 1);
     return Math.max(0, Math.min(W.filter((b) => isMorning(b) === morning).length, HALF_PAIR_MIN_BLOCKS, Math.floor(extra / 2)));
@@ -208,7 +249,7 @@ function scheduleOnce(input) {
   // （2026-12-09 Cynthia：12/16 陳語姍、黃依婷都 14:30 開始，16:30 以後沒人做無包裝）
   const tailPos = positions.find((p) => p.name === "無包裝出貨");
   const tailGap = (date) => {
-    const n = [...win(tailPos.id, date)].sort((a, b) => a - b).map((b) => occ.get(date)?.get(`${b}|${tailPos.id}`) || 0);
+    const n = [...win(tailPos.id, date)].sort((a, b) => a - b).map((b) => occ.get(date)?.get(k2(b, tailPos.id)) || 0);
     return n.reduce((sum, c, i) => sum + c - Math.min(...n.slice(i)), 0);
   };
   let tailAware = false; // 只在最後調無包裝時，找班才優先把無包裝排在越晚越好
@@ -217,52 +258,54 @@ function scheduleOnce(input) {
   const MORNING_SHORT_WEIGHT = 2;
   const pairDeficit = (date) =>
     pairPositions
-      .filter((p) => (cap.get(`${date}|${p.id}`) || 0) > 0)
+      .filter((p) => (cap.get(k2(date, p.id)) || 0) > 0)
       .reduce(
         (n, p) =>
           n +
           100 * halfPairShort(date, p.id) +
           [...win(p.id, date)].reduce(
-            (m, b) => m + (isMorning(b) ? MORNING_SHORT_WEIGHT : 1) * Math.max(0, minStaff(p.id) - (occ.get(date)?.get(`${b}|${p.id}`) || 0)),
+            (m, b) => m + (isMorning(b) ? MORNING_SHORT_WEIGHT : 1) * Math.max(0, minStaff(p.id) - (occ.get(date)?.get(k2(b, p.id)) || 0)),
             0,
           ),
         0,
       );
   const canDo = (s, posId, date, block, { ignoreRemaining = false, alone = false } = {}) => {
     const p = posById.get(posId);
-    if (!p || !win(posId, date).has(block)) return false;
-    if (!ignoreRemaining && (remaining.get(`${date}|${posId}`) || 0) <= 0) return false;
-    if (!ignoreRemaining && !halfHasRoom(p, date, block)) return false;
+    if (!p) return false;
+    // 便宜的條件先查（不會做的崗位最多），每格都會查好幾次
+    const lv = level(s.id, posId);
+    if (lv < 2) return false;
+    if (!win(posId, date).has(block)) return false;
     if (p.gender_restriction && p.gender_restriction !== s.gender) return false;
     if (!isFullTime(s) && fullTimeOnly.has(posId)) return false;
     // 內勤的人只做內勤（和印訂單），不排別的工作（2026-11-28 Cynthia）
     if (officePos && mains(s).includes(officePos.id) && posId !== officePos.id && posId !== printer?.id) return false;
-    const lv = level(s.id, posId);
-    if (lv < 2) return false;
+    if (!ignoreRemaining && (remaining.get(k2(date, posId)) || 0) <= 0) return false;
+    if (!ignoreRemaining && !halfHasRoom(p, date, block)) return false;
     if (lv === 2 && !alone && !someoneLevel3At(date, posId, block)) return false;
     if (isFullTime(s) && p.included_in_auto_schedule !== false && !fullTimeOverlapOk) {
       const half = fullTimeHalf.get(`${date}|${s.id}|${posId}`);
       if (half !== undefined && half !== isMorning(block)) return false;
-      if (staff.some((x) => x.id !== s.id && isFullTime(x) && grid.get(`${date}|${x.id}`)?.get(block) === posId)) return false;
+      if (fullTimers.some((x) => x.id !== s.id && grid.get(k2(date, x.id))?.get(block) === posId)) return false;
     }
     return true;
   };
   const assign = (s, date, block, posId) => {
     cell(date, s.id).set(block, posId);
     occAdd(s, date, block, posId, 1);
-    remaining.set(`${date}|${posId}`, (remaining.get(`${date}|${posId}`) || 0) - 1);
+    remaining.set(k2(date, posId), (remaining.get(k2(date, posId)) || 0) - 1);
     weekBlocks.set(s.id, weekBlocks.get(s.id) + 1);
   };
   // 這格還能排的崗位裡，最「缺人」的：剩下的格數除以這格還有空、會做的人數（無包裝出貨、箱出貨這種會做的人少的崗位先補）
   const urgency = (posId, date, block) => {
-    const left = remaining.get(`${date}|${posId}`) || 0;
+    const left = remaining.get(k2(date, posId)) || 0;
     const p = posById.get(posId);
     const supply = staff.filter(
       (x) =>
         level(x.id, posId) >= 2 &&
         (!p.gender_restriction || p.gender_restriction === x.gender) &&
         (isFullTime(x) || !fullTimeOnly.has(posId)) &&
-        !grid.get(`${date}|${x.id}`)?.has(block) &&
+        !grid.get(k2(date, x.id))?.has(block) &&
         availableBlocks(x, date).includes(block),
     ).length;
     return (left / Math.max(1, supply)) * (boosted.has(posId) ? 100 : 1);
@@ -275,18 +318,29 @@ function scheduleOnce(input) {
   const ROTATE_DAYS = 2;
   const FULL_TIME_EARLY_END = toMin("09:00");
   const keepsSequence = (s, date, block, posId) => {
-    const mine = new Map(cell(date, s.id));
-    mine.set(block, posId);
-    const sorted = [...mine.entries()].sort((a, b) => a[0] - b[0]);
-    const order = sorted.map(([, id]) => id);
-    const runs = order.filter((id, i) => i === 0 || order[i - 1] !== id);
-    const earlyOnly = (id) => isFullTime(s) && sorted.every(([b, x]) => x !== id || b < FULL_TIME_EARLY_END);
+    const mine = cell(date, s.id);
+    const runs = [];
+    const late = new Set(); // 9:00 以後還有做的崗位
+    let prev;
+    for (const b of ALL_BLOCKS) {
+      const id = b === block ? posId : mine.get(b);
+      if (id === undefined) continue;
+      if (id !== prev) runs.push((prev = id));
+      if (b >= FULL_TIME_EARLY_END) late.add(id);
+    }
+    const earlyOnly = (id) => isFullTime(s) && !late.has(id);
     return new Set(runs).size === runs.length && runs.filter((id) => id !== printer?.id && !earlyOnly(id)).length <= MAX_POSITIONS_PER_DAY;
   };
+  const autoPositionIds = positions.filter((p) => p.included_in_auto_schedule !== false).map((p) => p.id);
   // 這格可以排的崗位，照優先順序：主要崗位（最缺人的先）→ 其他會做的崗位（三級先）
   const positionOptions = (s, date, block, preferred) => {
-    const options = (list) => list.filter((id) => canDo(s, id, date, block) && keepsSequence(s, date, block, id)).sort((a, b) => urgency(b, date, block) - urgency(a, date, block));
-    const others = options(positions.filter((p) => p.included_in_auto_schedule !== false && !preferred.includes(p.id)).map((p) => p.id));
+    const options = (list) => {
+      const ok = list.filter((id) => canDo(s, id, date, block) && keepsSequence(s, date, block, id));
+      if (ok.length < 2) return ok;
+      const u = new Map(ok.map((id) => [id, urgency(id, date, block)]));
+      return ok.sort((a, b) => u.get(b) - u.get(a));
+    };
+    const others = options(autoPositionIds.filter((id) => !preferred.includes(id)));
     return [...options(preferred), ...others.filter((id) => level(s.id, id) === 3), ...others.filter((id) => level(s.id, id) !== 3)];
   };
   const pickPosition = (s, date, block, preferred) => positionOptions(s, date, block, preferred)[0] ?? null;
@@ -304,7 +358,7 @@ function scheduleOnce(input) {
   let saturdayFullTime = null;
   if (saturday) {
     // 只在會做週六工作的正職裡輪流：週六有時數的崗位（印訂單除外）至少二級，不然整天沒事做（例如只會內勤窗口的人）
-    const saturdayWork = positions.filter((p) => p.id !== printer?.id && (cap.get(`${saturday}|${p.id}`) || 0) > 0);
+    const saturdayWork = positions.filter((p) => p.id !== printer?.id && (cap.get(k2(saturday, p.id)) || 0) > 0);
     saturdayFullTime =
       staff
         .filter((s) => isFullTime(s) && s.can_work_saturday && !onLeave(s, saturday))
@@ -318,7 +372,7 @@ function scheduleOnce(input) {
     } else if (saturdayFullTime) {
       // 週六上班的正職另外休一個平日：挑時數上限加總最少的平日（一樣少挑比較晚的），出貨優先日不休
       const weekdays = openDates.filter((d) => d !== saturday && !isPriorityShippingDay(d, input.specialDates).isPriority && !onLeave(saturdayFullTime, d));
-      const total = (d) => positions.reduce((sum, p) => sum + (cap.get(`${d}|${p.id}`) || 0), 0);
+      const total = (d) => positions.reduce((sum, p) => sum + (cap.get(k2(d, p.id)) || 0), 0);
       // 試排頁手動指定的補休日優先，指定了就只休那天（2026-12-09 Cynthia：12/14 那週王瀞玉改休 12/15，登記休假會變成休兩天）
       const manual = (input.dayOffs || []).find((x) => x.pt_id === saturdayFullTime.id && x.date !== saturday && openDates.includes(x.date) && !onLeave(saturdayFullTime, x.date))?.date;
       const off = manual ?? [...weekdays].sort((a, b) => total(a) - total(b) || (a < b ? 1 : -1))[0];
@@ -346,7 +400,7 @@ function scheduleOnce(input) {
   // 例如兩筆共 6 小時就是 9:00-12:30、13:30-16:00（2026-11-30 Cynthia）
   const isLearner = (id) => learners.some((x) => x.id === id);
   const taskTotal = (req, pos, times) =>
-    cap.get(`${req.date}|${pos.id}`) || ALL_BLOCKS.filter((b) => b >= toMin(times[0]) && b + BLOCK <= toMin(times[1]) && win(pos.id, req.date).has(b)).length;
+    cap.get(k2(req.date, pos.id)) || ALL_BLOCKS.filter((b) => b >= toMin(times[0]) && b + BLOCK <= toMin(times[1]) && win(pos.id, req.date).has(b)).length;
   const taskPlan = (s, req, pos, times, n) => {
     const mine = cell(req.date, s.id);
     const taskEnds = [...mine].filter(([, id]) => posById.get(id)?.included_in_auto_schedule === false).map(([b]) => b + BLOCK);
@@ -374,7 +428,7 @@ function scheduleOnce(input) {
   // ── 1b. 臨時指定：指定某人某天某段時間做某個崗位，先放進去、之後的調整都不動，其他人照規則排在旁邊
   // （2026-12-04 Cynthia：12/8 小玉休假，讓預備轉正的人控出貨）。登記沒空的時間照樣排、提醒一下
   const pins = new Set(); // `${date}|${ptId}|${block}`
-  const pinnedPositions = new Map(); // `${date}|${ptId}` -> Set(posId)
+  const pinnedPositions = new Map(); // k2(date, ptId) -> Set(posId)
   for (const o of input.overrides || []) {
     const s = staffById.get(o.pt_id);
     const p = posById.get(o.position_id);
@@ -385,13 +439,13 @@ function scheduleOnce(input) {
       assign(s, o.date, b, p.id);
       pins.add(`${o.date}|${s.id}|${b}`);
     }
-    const k = `${o.date}|${s.id}`;
+    const k = k2(o.date, s.id);
     pinnedPositions.set(k, new Set([...(pinnedPositions.get(k) || []), p.id]));
     const off = blocks.filter((b) => !registered.has(b));
     if (off.length) warnings.push({ type: "override", date: o.date, ptId: s.id, message: `${dayLabel(o.date)} ${s.name} 臨時指定做${p.name}，其中 ${off.length / 2} 小時是他登記沒空的時間，照樣排` });
   }
   const isPinned = (date, ptId, b) => pins.has(`${date}|${ptId}|${b}`);
-  const pinnedDay = (date, ptId) => pinnedPositions.has(`${date}|${ptId}`);
+  const pinnedDay = (date, ptId) => pinnedPositions.has(k2(date, ptId));
 
   // 任務沒指定人、或指定的人數不夠時，可以補的 PT：會做（二級要有三級的人一起）、那段時間都有空、
   // 加上任務一天不超過 6 小時、一週不超過 5 天；車趟的人那天車趟有時數就不挑（2026-11-29 Cynthia：只挑 PT）
@@ -407,11 +461,11 @@ function scheduleOnce(input) {
     const hasLevel3 = people.some((id) => level(id, pos.id) === 3);
     const candidates = staff
       .filter((x) => !isFullTime(x) && !isLearner(x.id) && !people.includes(x.id) && level(x.id, pos.id) >= (hasLevel3 ? 2 : 3))
-      .filter((x) => x.id !== driver?.id || !(cap.get(`${req.date}|${driverPos.id}`) > 0))
+      .filter((x) => x.id !== driver?.id || !(cap.get(k2(req.date, driverPos.id)) > 0))
       .filter((x) => (getWeekdayIndex(req.date) === 5 ? x.can_work_saturday : x.auto_schedule_weekdays !== false))
       .filter((x) => {
         const mine = cell(req.date, x.id);
-        const days = openDates.filter((d) => d !== req.date && grid.get(`${d}|${x.id}`)?.size).length;
+        const days = openDates.filter((d) => d !== req.date && grid.get(k2(d, x.id))?.size).length;
         return taskPlan(x, req, pos, times, share).length === share && mine.size + share <= PT_MAX_BLOCKS && days < PT_MAX_DAYS;
       })
       .map((x) => x.id);
@@ -421,7 +475,7 @@ function scheduleOnce(input) {
   // 本週任務放完，PT 一天超過 6 小時的提醒（任務登記是照舊時段登記的，上午、下午都登記就會超過）
   for (const d of openDates) {
     for (const s of staff.filter((x) => !isFullTime(x))) {
-      const n = grid.get(`${d}|${s.id}`)?.size || 0;
+      const n = grid.get(k2(d, s.id))?.size || 0;
       if (n > PT_MAX_BLOCKS) {
         warnings.push({ type: "task", date: d, ptId: s.id, message: `${dayLabel(d)} ${s.name} 本週任務排了 ${n / 2} 小時，超過 PT 一天最多 6 小時，請到任務登記調整` });
       }
@@ -433,7 +487,7 @@ function scheduleOnce(input) {
   const dayOrder = [...openDates].sort((a, b) => (a === saturday ? -1 : b === saturday ? 1 : a < b ? -1 : 1));
   const snapshotDay = (date) => ({
     grid: [...grid].filter(([k]) => k.startsWith(`${date}|`)).map(([k, m]) => [k, new Map(m)]),
-    remaining: [...remaining].filter(([k]) => k.startsWith(`${date}|`)),
+    remaining: positions.map((p) => [k2(date, p.id), remaining.get(k2(date, p.id))]),
     weekBlocks: new Map(weekBlocks),
     occ: new Map(occ.get(date) || []),
     occ3: new Map(occ3.get(date) || []),
@@ -442,6 +496,7 @@ function scheduleOnce(input) {
   const restoreDay = (date, snap) => {
     for (const k of [...grid.keys()]) if (k.startsWith(`${date}|`)) grid.delete(k);
     for (const [k, m] of snap.grid) grid.set(k, new Map(m));
+    cellCache.delete(date);
     for (const [k, v] of snap.remaining) remaining.set(k, v);
     for (const [k, v] of snap.weekBlocks) weekBlocks.set(k, v);
     occ.set(date, new Map(snap.occ));
@@ -450,13 +505,13 @@ function scheduleOnce(input) {
     for (const [k, v] of snap.half) fullTimeHalf.set(k, v);
   };
   const shortOf = (date) =>
-    positions.filter((p) => p.included_in_auto_schedule !== false && (remaining.get(`${date}|${p.id}`) || 0) > 0);
+    positions.filter((p) => p.included_in_auto_schedule !== false && (remaining.get(k2(date, p.id)) || 0) > 0);
   // 「上午、下午都要有人」的崗位某一邊沒人，比缺幾小時嚴重：一邊沒人算 100 格
   const uncoveredHalves = (date) =>
     positions
       .filter((p) => p.included_in_auto_schedule !== false && needsBothHalves(p, date))
       .reduce((n, p) => n + [true, false].filter((m) => halfUsed(p, date, m) === 0).length, 0);
-  const shortBlocks = (date) => shortOf(date).reduce((sum, p) => sum + remaining.get(`${date}|${p.id}`), 0) + 100 * uncoveredHalves(date);
+  const shortBlocks = (date) => shortOf(date).reduce((sum, p) => sum + remaining.get(k2(date, p.id)), 0) + 100 * uncoveredHalves(date);
   // 一次只調一個崗位分別試（兩個都調等於沒分輕重），再試全部一起調，選缺最少的
   for (const date of dayOrder) {
     const start = snapshotDay(date);
@@ -511,7 +566,7 @@ function scheduleOnce(input) {
           cell(date, split.afternoon.id).delete(b);
           occAdd(split.afternoon, date, b, printer.id, -1);
           weekBlocks.set(split.afternoon.id, weekBlocks.get(split.afternoon.id) - 1);
-          remaining.set(`${date}|${printer.id}`, remaining.get(`${date}|${printer.id}`) + 1);
+          remaining.set(k2(date, printer.id), remaining.get(k2(date, printer.id)) + 1);
           assign(split.morning, date, b, printer.id);
         }
         for (const s of [split.morning, split.afternoon]) {
@@ -534,7 +589,7 @@ function scheduleOnce(input) {
           if (cell(date, s.id).has(b)) continue;
           const pick = () =>
             positionOptions(s, date, b, mains(s)).find((id) => {
-              const left = remaining.get(`${date}|${id}`) - 1;
+              const left = remaining.get(k2(date, id)) - 1;
               return !spareFragments || left === 0 || left >= PT_MIN_BLOCKS;
             });
           let posId = pick();
@@ -568,7 +623,7 @@ function scheduleOnce(input) {
     const beforeFullTime = splits.length > 1 ? snapshotDay(date) : null;
     // 一樣少時照輪替挑：同一種排法連續做滿 ROTATE_DAYS 天（只算兩人都分著帶的日子）就換另一人上午帶，三個崗位都輪得到
     // （2026-12-05 Cynthia：每兩天換一次）
-    const doesHalf = (d, s, posId, morning) => [...(grid.get(`${d}|${s.id}`) || [])].some(([b, id]) => id === posId && isMorning(b) === morning);
+    const doesHalf = (d, s, posId, morning) => [...(grid.get(k2(d, s.id)) || [])].some(([b, id]) => id === posId && isMorning(b) === morning);
     const rotationRank = (split) => {
       if (!split) return 0;
       const did = (d, m, a) => doesHalf(d, m, split.p.id, true) && doesHalf(d, a, split.p.id, false);
@@ -690,7 +745,7 @@ function scheduleOnce(input) {
     // ── 5b. 崗位剩不到 3 小時、PT 排不進去，是因為正職補空檔做掉一點：讓正職讓出來改做別的，找還沒上班的 PT 排一個完整的班，
     // 缺的有變少才用（例如正職多半小時去做無包裝，剩 2.5 小時沒人能排，2026-11-28）
     for (const p of positions) {
-      const left = remaining.get(`${date}|${p.id}`) || 0;
+      const left = remaining.get(k2(date, p.id)) || 0;
       // 正職讓出來的時間不能比補到的還多（不要為了補半小時讓正職空 2.5 小時）
       if (p.included_in_auto_schedule === false || left === 0 || left >= PT_MIN_BLOCKS || PT_MIN_BLOCKS - left > left) continue;
       // 正職只讓出湊滿 3 小時需要的格數（從一天最後面讓），不要讓正職整個下午沒事做
@@ -730,7 +785,7 @@ function scheduleOnce(input) {
     // ── 5c. 崗位還差一點、PT 湊不成班時，請會做的正職把一天最後幾格換過來做，之後 PT 延長班補正職讓出來的崗位
     // （例如無包裝出貨要兩個人重疊，正職 16:00 後換去做無包裝，2026-11-28）
     for (const p of positions) {
-      let left = remaining.get(`${date}|${p.id}`) || 0;
+      let left = remaining.get(k2(date, p.id)) || 0;
       if (p.included_in_auto_schedule === false || left === 0) continue;
       for (const s of fullTimers) {
         if (left === 0) break;
@@ -752,7 +807,7 @@ function scheduleOnce(input) {
     // ── 5d. 還是差一點：從已經上班的 PT 讓出一些時數，讓還沒上班、會做這個崗位的 PT 排一個 3 小時的班
     // （例如無包裝出貨要兩個人重疊，出貨已經被別人排滿，陳語姍湊不成 3 小時，2026-11-28 Cynthia：PT 把無包裝排滿）
     for (const p of positions) {
-      const left = remaining.get(`${date}|${p.id}`) || 0;
+      const left = remaining.get(k2(date, p.id)) || 0;
       if (p.included_in_auto_schedule === false || left === 0 || left >= PT_MIN_BLOCKS) continue;
       const before = shortBlocks(date);
       // 還沒上班、或只上半天的人（例如陳語姍只排到下午 3 小時無包裝，早上的出貨已經被別人排滿）
@@ -796,9 +851,9 @@ function scheduleOnce(input) {
     // ── 5e. 還是差一點、又沒有空的人：請已經上班、會做的 PT 把班的最後幾格換過來做，讓出來的崗位再由別的 PT 延長補；
     // 缺的有變少才用（例如無包裝要兩個人重疊，黃依婷最後 1.5 小時改做無包裝，李玄鳳延長補出貨，2026-11-28）
     for (const p of positions) {
-      if (p.included_in_auto_schedule === false || (remaining.get(`${date}|${p.id}`) || 0) === 0) continue;
+      if (p.included_in_auto_schedule === false || (remaining.get(k2(date, p.id)) || 0) === 0) continue;
       for (const y of pts) {
-        let left = remaining.get(`${date}|${p.id}`) || 0;
+        let left = remaining.get(k2(date, p.id)) || 0;
         const mine = [...cell(date, y.id)].sort((a, b) => b[0] - a[0]);
         if (left === 0 || y.id === driver?.id || pinnedDay(date, y.id) || mine.length === 0 || mine.every(([b]) => isMorning(b) === isMorning(mine[0][0]))) continue;
         const before = shortBlocks(date);
@@ -843,7 +898,7 @@ function scheduleOnce(input) {
             if (!bs.every((b) => xAvail.has(b) && canDo(x, p.id, date, b, { ignoreRemaining: true }))) continue;
             for (const b of bs) {
               assign(x, date, b, p.id);
-              remaining.set(`${date}|${p.id}`, remaining.get(`${date}|${p.id}`) + 1);
+              remaining.set(k2(date, p.id), remaining.get(k2(date, p.id)) + 1);
             }
             placed = true;
           }
@@ -858,12 +913,12 @@ function scheduleOnce(input) {
     // 三級的人有來、只是被排去做別的不算，2026-12-02 Cynthia）
     // 臨時指定去做別的崗位的人也不算有空（2026-12-04 Cynthia：李睿懷控出貨那天，箱出貨由李信賢頂）
     const registeredFree = (y, posId) => {
-      const pinned = pinnedPositions.get(`${date}|${y.id}`);
+      const pinned = pinnedPositions.get(k2(date, y.id));
       if (pinned && !pinned.has(posId)) return false;
       return registeredBlocks(y, date).some((b) => win(posId, date).has(b));
     };
     for (const p of positions) {
-      const key = `${date}|${p.id}`;
+      const key = k2(date, p.id);
       const total = cap.get(key) || 0;
       if (p.included_in_auto_schedule === false || total === 0 || total >= PT_MIN_BLOCKS || remaining.get(key) !== total) continue;
       const W = [...win(p.id, date)].sort((a, b) => a - b);
@@ -907,8 +962,8 @@ function scheduleOnce(input) {
     };
     // 要搭配的崗位為了讓上午、下午都有人，最多可以少排半小時，不算缺（2026-12-04：12/9 出貨時數都排滿了，
     // 黃盈珊換到上午出貨後，下午多出的半小時沒人能做）
-    const leftAtStart = new Map(pairPositions.map((p) => [p.id, remaining.get(`${date}|${p.id}`) || 0]));
-    const unusedNow = () => pairPositions.map((p) => (remaining.get(`${date}|${p.id}`) || 0) - leftAtStart.get(p.id));
+    const leftAtStart = new Map(pairPositions.map((p) => [p.id, remaining.get(k2(date, p.id)) || 0]));
+    const unusedNow = () => pairPositions.map((p) => (remaining.get(k2(date, p.id)) || 0) - leftAtStart.get(p.id));
     const state = () => ({
       short: shortBlocks(date) - unusedNow().reduce((n, u) => n + Math.max(0, Math.min(1, u)), 0),
       over: unusedNow().some((u) => u > 1),
@@ -995,21 +1050,21 @@ function scheduleOnce(input) {
     }
     pairAware = false;
     pairPositions.forEach((p, i) => {
-      if (unusedNow()[i] > 0 && leftAtStart.get(p.id) === 0) pairUnused.add(`${date}|${p.id}`);
+      if (unusedNow()[i] > 0 && leftAtStart.get(p.id) === 0) pairUnused.add(k2(date, p.id));
     });
   }
   const flips = [];
   const pairUnused = new Set();
 
   function tailFill(date) {
-    if (!tailPos || date === saturday || !(cap.get(`${date}|${tailPos.id}`) > 0)) return;
+    if (!tailPos || date === saturday || !(cap.get(k2(date, tailPos.id)) > 0)) return;
     const W = [...win(tailPos.id, date)].sort((a, b) => a - b);
     const seqOk = (s) => {
       const [first] = cell(date, s.id);
       return !first || keepsSequence(s, date, first[0], first[1]);
     };
     // 每個崗位都不能比原本缺更多（不要無包裝少缺一點、換成一倉缺）
-    const state = () => ({ gap: tailGap(date), short: positions.map((p) => remaining.get(`${date}|${p.id}`) || 0), pair: pairDeficit(date), frags: fragments(date).length, orphans: orphans(date), order: orderGapNow(), handoffs: positions.reduce((n, p) => n + handoffGaps(date, p.id), 0) });
+    const state = () => ({ gap: tailGap(date), short: positions.map((p) => remaining.get(k2(date, p.id)) || 0), pair: pairDeficit(date), frags: fragments(date).length, orphans: orphans(date), order: orderGapNow(), handoffs: positions.reduce((n, p) => n + handoffGaps(date, p.id), 0) });
     for (let round = 0; round < 10; round++) {
       const before = state();
       if (before.gap === 0) return;
@@ -1162,7 +1217,7 @@ function scheduleOnce(input) {
   function handoffGaps(date, posId) {
     let n = 0;
     for (const half of [true, false]) {
-      const c = [...win(posId, date)].filter((b) => isMorning(b) === half).sort((a, b) => a - b).map((b) => occ.get(date)?.get(`${b}|${posId}`) || 0);
+      const c = [...win(posId, date)].filter((b) => isMorning(b) === half).sort((a, b) => a - b).map((b) => occ.get(date)?.get(k2(b, posId)) || 0);
       for (let k = 1; k <= Math.max(0, ...c); k++) n += c.filter((v, i) => v >= k && (i === 0 || c[i - 1] < k)).length - 1;
     }
     return n;
@@ -1254,7 +1309,7 @@ function scheduleOnce(input) {
   }
   // 這週別天已經上班幾天
   function workDays(s, date) {
-    return openDates.filter((d) => d !== date && grid.get(`${d}|${s.id}`)?.size).length;
+    return openDates.filter((d) => d !== date && grid.get(k2(d, s.id))?.size).length;
   }
 
   function dayMaxBlocks(s) {
@@ -1279,7 +1334,7 @@ function scheduleOnce(input) {
     const openHalves = new Set(
       positions
         .filter((p) => needsBothHalves(p, date))
-        .flatMap((p) => [true, false].filter((m) => halfUsed(p, date, m) === 0).map((m) => `${p.id}|${m}`)),
+        .flatMap((p) => [true, false].filter((m) => halfUsed(p, date, m) === 0).map((m) => k2(p.id, m))),
     );
     const windows = [];
     for (let i = 0; i < avail.length; i++) {
@@ -1296,7 +1351,7 @@ function scheduleOnce(input) {
       if (!plan) continue;
       const halves = new Set(plan.map(([b, id]) => `${id}|${isMorning(b)}`).filter((k) => openHalves.has(k))).size;
       const mainCount = plan.filter(([, id]) => mains(s).includes(id)).length;
-      const crowd = plan.reduce((sum, [b, id]) => sum + (occ.get(date)?.get(`${b}|${id}`) || 0), 0);
+      const crowd = plan.reduce((sum, [b, id]) => sum + (occ.get(date)?.get(k2(b, id)) || 0), 0);
       const pairs = !pairAware ? 0 : plan.filter(([b, id]) => !fixed.has(b) && underStaffed(date, id, b)).length;
       const tail = !tailAware ? 0 : plan.reduce((n, [b, id]) => n + (id === tailPos.id ? b : 0), 0);
       const score = [halves, plan.length, tail, mainCount, pairs, -crowd, -blocks[0]];
@@ -1310,7 +1365,7 @@ function scheduleOnce(input) {
     const posId = cell(date, s.id).get(b);
     cell(date, s.id).delete(b);
     occAdd(s, date, b, posId, -1);
-    remaining.set(`${date}|${posId}`, remaining.get(`${date}|${posId}`) + 1);
+    remaining.set(k2(date, posId), remaining.get(k2(date, posId)) + 1);
     weekBlocks.set(s.id, weekBlocks.get(s.id) - 1);
   }
 
@@ -1400,8 +1455,8 @@ function scheduleOnce(input) {
   // ── 提醒
   for (const d of openDates) {
     for (const p of positions) {
-      const total = cap.get(`${d}|${p.id}`) || 0;
-      const left = remaining.get(`${d}|${p.id}`) || 0;
+      const total = cap.get(k2(d, p.id)) || 0;
+      const left = remaining.get(k2(d, p.id)) || 0;
       // 任務崗位只照本週任務排，沒登記任務的日子不算缺
       if (p.included_in_auto_schedule === false) continue;
       if (needsBothHalves(p, d)) {
@@ -1411,7 +1466,7 @@ function scheduleOnce(input) {
           }
         }
       }
-      if (left > 0 && pairUnused.has(`${d}|${p.id}`)) {
+      if (left > 0 && pairUnused.has(k2(d, p.id))) {
         warnings.push({
           type: "pairing",
           date: d,
@@ -1431,13 +1486,13 @@ function scheduleOnce(input) {
   // 人數不夠的時段（連在一起的併成一段），順便算要每段都夠人，這個崗位那天時數至少要設多少
   for (const d of openDates) {
     for (const p of pairPositions) {
-      const total = cap.get(`${d}|${p.id}`) || 0;
+      const total = cap.get(k2(d, p.id)) || 0;
       if (total === 0) continue;
       const k = minStaff(p.id);
       const W = [...win(p.id, d)].sort((a, b) => a - b);
       const runs = [];
       for (const b of W) {
-        const n = occ.get(d)?.get(`${b}|${p.id}`) || 0;
+        const n = occ.get(d)?.get(k2(b, p.id)) || 0;
         if (n >= k) continue;
         const last = runs[runs.length - 1];
         if (last && last.end === b && last.n === n && isMorning(b) === isMorning(last.start)) last.end = b + BLOCK;
@@ -1445,7 +1500,7 @@ function scheduleOnce(input) {
       }
       if (runs.length === 0) continue;
       const need = W.length * k;
-      const left = remaining.get(`${d}|${p.id}`) || 0;
+      const left = remaining.get(k2(d, p.id)) || 0;
       // 時數不夠整天都這麼多人：上午、下午各有 2 小時夠人、沒有沒人的時段就好，不提醒
       if (need > total && left === 0) {
         const thin = [true, false].filter((m) => halfPaired(d, p.id, m) < halfPairTarget(d, p.id, m));
@@ -1475,7 +1530,7 @@ function scheduleOnce(input) {
   // 車趟的人天天上班，不跟其他 PT 比
   // 新人學習天數沒排滿的提醒（那幾天老手沒做他要學的崗位，或他沒空）
   for (const x of learners) {
-    const days = openDates.filter((d) => grid.get(`${d}|${x.id}`)?.size).length;
+    const days = openDates.filter((d) => grid.get(k2(d, x.id))?.size).length;
     if (days < maxDays(x)) warnings.push({ type: "order", ptId: x.id, message: `新人 ${x.name} 這週只排到 ${days} 天（設每週學習 ${x.learning_days_per_week} 天）：會做的三級老手那幾天沒做他要學的崗位，或他沒空` });
   }
   const ptHours = staff.filter((s) => !isFullTime(s) && s.id !== driver?.id && !learners.includes(s)).map((s) => ({ s, h: weekBlocks.get(s.id) / 2 }));
@@ -1520,8 +1575,8 @@ function scheduleOnce(input) {
     // 整週調整用：哪天哪個崗位缺、誰那天有空沒排、誰哪天有上班
     shortCells: openDates.flatMap((d) => shortOf(d).map((p) => ({ date: d, positionId: p.id }))),
     idleCapable: (date, posId) =>
-      staff.filter((x) => !isFullTime(x) && x.id !== driver?.id && level(x.id, posId) === 3 && !onLeave(x, date) && !grid.get(`${date}|${x.id}`)?.size),
-    workDates: (ptId) => openDates.filter((d) => grid.get(`${d}|${ptId}`)?.size),
+      staff.filter((x) => !isFullTime(x) && x.id !== driver?.id && level(x.id, posId) === 3 && !onLeave(x, date) && !grid.get(k2(date, x.id))?.size),
+    workDates: (ptId) => openDates.filter((d) => grid.get(k2(d, ptId))?.size),
     // 每週時數快用完、會做這個崗位的人（每天少排一點才可能多上幾天）
     capable: (posId) =>
       staff.filter(
@@ -1551,8 +1606,22 @@ function pickTaskStaff(input) {
   const name = new Map((input.staff || []).map((s) => [s.id, s.name]));
   const notes = [];
   const skip = new Set();
+  // 同一組人選排過就記住結果，不重排（一週要排好幾十次，每次都要好幾百毫秒）
+  const pickKey = () => JSON.stringify([...picked].filter(([, ids]) => ids.length).sort((a, b) => a[0] - b[0]));
+  const baseMemo = new Map();
+  const weekMemo = new Map();
+  const baseFor = () => {
+    const k = pickKey();
+    if (!baseMemo.has(k)) baseMemo.set(k, scheduleOnce({ ...withPicks(), extraDaysOff: new Set() }));
+    return baseMemo.get(k);
+  };
+  const weekFor = () => {
+    const k = pickKey();
+    if (!weekMemo.has(k)) weekMemo.set(k, weekBest(withPicks(), baseFor()));
+    return weekMemo.get(k);
+  };
   for (let seats = 0; seats < 40; seats++) {
-    const base = scheduleOnce({ ...withPicks(), extraDaysOff: new Set() });
+    const base = baseFor();
     const opening = base.taskOpenings.find((o) => !skip.has(o.index));
     if (!opening) break;
     if (opening.candidates.length === 0) {
@@ -1561,16 +1630,18 @@ function pickTaskStaff(input) {
       continue;
     }
     let choice = null;
-    for (const id of opening.candidates) {
+    // 只有一個人選、這筆還沒有人時不用比，直接排他
+    if (opening.candidates.length === 1 && opening.filled === 0) choice = { id: opening.candidates[0] };
+    for (const id of choice ? [] : opening.candidates) {
       picked.set(opening.index, [...(picked.get(opening.index) || []), id]);
       // 用整週調整後的結果比（只排一次的話，整週調整能補回來的缺口會讓大家看起來一樣）
-      const short = weekBest(withPicks()).shortBlocks;
+      const short = weekFor().shortBlocks;
       picked.get(opening.index).pop();
       if (!choice || short < choice.short || (short === choice.short && rank.get(id) < rank.get(choice.id))) choice = { id, short };
     }
     // 一筆任務總時數固定，第二個人起只是分著做：排了反而讓其他崗位缺更多（例如會箱出貨的人被拉去做任務）就不排
     // （2026-11-30 Cynthia：批發訂單一筆總共 3 小時）
-    if (opening.filled > 0 && choice.short > weekBest(withPicks()).shortBlocks) {
+    if (opening.filled > 0 && choice.short > weekFor().shortBlocks) {
       notes.push({ type: "task", date: opening.date, message: `${opening.label} 登記 ${opening.filled + opening.missing} 人，只排了 ${opening.filled} 人：再加人分著做會讓其他崗位缺人，總時數由已經排的人做完` });
       skip.add(opening.index);
       continue;
@@ -1578,19 +1649,19 @@ function pickTaskStaff(input) {
     picked.set(opening.index, [...(picked.get(opening.index) || []), choice.id]);
     notes.push({ type: "task", date: opening.date, ptId: choice.id, message: `${opening.label} 自動安排 ${name.get(choice.id)}` });
   }
-  return { input: withPicks(), notes };
+  return { input: withPicks(), notes, week: weekFor() };
 }
 
-function weekBest(input) {
+function weekBest(input, first) {
   let extraDaysOff = new Set();
-  let best = scheduleOnce({ ...input, extraDaysOff });
+  let best = first ?? scheduleOnce({ ...input, extraDaysOff });
   const tried = new Set();
   for (let trials = 0; trials < MAX_WEEK_TRIALS; trials++) {
     const candidates = best.shortCells.flatMap(({ date, positionId }) =>
       [...best.idleCapable(date, positionId), ...best.capable(positionId)].flatMap((s) => [
         `${s.id}|shorten`,
         // 週六也可以試著不排：只有他會做的崗位平日缺人、週六他做的事別人能做時，他週六休、平日多上一天（2026-11-30 Cynthia：12/14 箱出貨）
-        ...best.workDates(s.id).filter((d) => d !== date).map((d) => `${s.id}|${d}`),
+        ...best.workDates(s.id).filter((d) => d !== date).map((d) => k2(s.id, d)),
       ]),
     );
     const key = candidates.find((k) => !tried.has(k) && !extraDaysOff.has(k));
@@ -1616,8 +1687,7 @@ function weekBest(input) {
 }
 
 export function generateHourSchedule(rawInput) {
-  const { input, notes } = pickTaskStaff(rawInput);
-  const week = weekBest(input);
+  const { input, notes, week } = pickTaskStaff(rawInput);
   // 整週排好後再做一次人數搭配（崗位有設同時至少幾人時）、無包裝排到最後
   const best = scheduleOnce({ ...input, extraDaysOff: week.extraDaysOff, pairUp: true });
   const { segments, hoursByStaff, capByDayPosition, filledByDayPosition, saturdayDuty } = best;

@@ -4,7 +4,7 @@ import { createClient } from "@/lib/supabase/server";
 import { addDays, formatDateLabel, getDefaultWeekMonday, getMonday, WEEKDAY_LABELS } from "@/lib/date";
 import { getCachedActivePt } from "@/lib/cachedReferenceData";
 import { loadHourScheduleInput } from "@/lib/autoSchedule/loadHourInput";
-import { generateHourSchedule } from "@/lib/autoSchedule/hourSchedule";
+import { cachedHourSchedule } from "@/lib/autoSchedule/cachedHourSchedule";
 import { PrintButton } from "@/components/admin/PrintButton";
 
 // 新版試排的總班表：外觀跟舊版總班表（/admin/schedule/print）一樣，發到群組用；
@@ -48,7 +48,7 @@ export default async function HourSchedulePrintPage({ searchParams }: { searchPa
 
   const supabase = await createClient();
   const [input, people] = await Promise.all([loadHourScheduleInput(supabase, monday), getCachedActivePt()]);
-  const { segments } = generateHourSchedule(input) as { segments: Segment[] };
+  const { segments } = (await cachedHourSchedule(input)) as { segments: Segment[] };
   const positionName = new Map(input.positions.map((p) => [p.id, p.name]));
   const level = new Map(input.abilities.map((a) => [`${a.pt_id}|${a.position_id}`, a.level]));
   const staffName = new Map(input.staff.map((s) => [s.id, s.name]));

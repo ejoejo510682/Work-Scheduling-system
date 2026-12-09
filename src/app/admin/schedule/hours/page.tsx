@@ -3,7 +3,8 @@ import { requireRole } from "@/lib/auth/requireRole";
 import { createClient } from "@/lib/supabase/server";
 import { addDays, getDefaultWeekMonday, getMonday } from "@/lib/date";
 import { loadHourScheduleInput } from "@/lib/autoSchedule/loadHourInput";
-import { generateHourSchedule } from "@/lib/autoSchedule/hourSchedule";
+import { cachedHourSchedule, warmHourSchedule } from "@/lib/autoSchedule/cachedHourSchedule";
+import { after } from "next/server";
 import { LightModeToggle } from "./LightModeToggle";
 import { OverridesPanel } from "./OverridesPanel";
 import { DayOffPanel } from "./DayOffPanel";
@@ -61,7 +62,8 @@ export default async function HourSchedulePreviewPage({ searchParams }: { search
   const monday = params.week ? getMonday(params.week) : getDefaultWeekMonday();
   const supabase = await createClient();
   const input = await loadHourScheduleInput(supabase, monday);
-  const result = generateHourSchedule(input) as {
+  after(() => warmHourSchedule(monday));
+  const result = (await cachedHourSchedule(input)) as {
     segments: Segment[];
     warnings: Warning[];
     hoursByStaff: Record<string, number>;

@@ -24,7 +24,8 @@ export async function proxy(request: NextRequest) {
     },
   );
 
-  await supabase.auth.getUser();
+  // getClaims 在伺服器本機驗證登入（資料庫用 ES256 金鑰簽），不用每次換頁都問一次 Supabase；快過期時一樣會續期
+  await supabase.auth.getClaims();
 
   return response;
 }
