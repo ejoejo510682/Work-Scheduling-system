@@ -386,7 +386,11 @@ function scheduleOnce(input) {
     // 主要崗位沒有別的正職能代的人（例如只有許庭瑄會內勤窗口），週六上班先不補休，免得那個平日整天沒人（2026-11-27 Cynthia）
     const irreplaceable = (s) =>
       mains(s).some((id) => fullTimeOnly.has(id) && !staff.some((x) => x.id !== s.id && isFullTime(x) && level(x.id, id) >= 2));
-    if (saturdayFullTime && irreplaceable(saturdayFullTime)) {
+    // 試排頁選「補班」：補休日存成週六那天，這週週一到週五照常上班（2026-12-13 Cynthia 選甲：個人補班）
+    const makeUp = !!saturdayFullTime && (input.dayOffs || []).some((x) => x.pt_id === saturdayFullTime.id && x.date === saturday);
+    if (makeUp) {
+      warnings.push({ type: "day_off", date: saturday, ptId: saturdayFullTime.id, message: `正職 ${saturdayFullTime.name} 這週六補班，週一到週五照常上班，不補休` });
+    } else if (saturdayFullTime && irreplaceable(saturdayFullTime)) {
       warnings.push({ type: "day_off", date: saturday, ptId: saturdayFullTime.id, message: `正職 ${saturdayFullTime.name} 輪到週六，主要崗位沒有別的正職能代，這週先不補休` });
     } else if (saturdayFullTime) {
       // 週六上班的正職另外休一個平日：挑時數上限加總最少的平日（一樣少挑比較晚的），出貨優先日不休

@@ -1,6 +1,7 @@
 "use client";
 
 // 週六上班的正職這週補休哪天：不指定就照系統挑（時數最少的平日），指定了就只休那天（2026-12-09 Cynthia：12/14 那週王瀞玉改休 12/15）
+// 選「補班」存成週六那天：個人補班，週一到週五照常上班（2026-12-13 Cynthia）
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
@@ -18,11 +19,13 @@ const inputClass =
 
 export function DayOffPanel({
   weekdays,
+  saturday,
   person,
   offDate,
   chosen,
 }: {
   weekdays: string[];
+  saturday: string | null;
   person: { id: string; name: string };
   offDate: string | null;
   chosen: DayOff[];
@@ -30,7 +33,8 @@ export function DayOffPanel({
   const router = useRouter();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const manual = chosen.find((x) => x.pt_id === person.id && weekdays.includes(x.date))?.date ?? "";
+  const manual = chosen.find((x) => x.pt_id === person.id && (weekdays.includes(x.date) || x.date === saturday))?.date ?? "";
+  const days = saturday ? [...weekdays, saturday].sort() : weekdays;
 
   async function choose(date: string) {
     setBusy(true);
@@ -40,8 +44,8 @@ export function DayOffPanel({
       .from("hour_schedule_day_offs")
       .delete()
       .eq("pt_id", person.id)
-      .gte("date", weekdays[0])
-      .lte("date", weekdays[weekdays.length - 1]);
+      .gte("date", days[0])
+      .lte("date", days[days.length - 1]);
     const { error: addError } = delError || !date ? { error: null } : await supabase.from("hour_schedule_day_offs").insert({ pt_id: person.id, date });
     setBusy(false);
     const failed = delError ?? addError;
@@ -57,8 +61,8 @@ export function DayOffPanel({
       <h2 className="font-bold text-zinc-900 dark:text-zinc-50">週六上班正職的補休日</h2>
       <p className="mt-1 text-sm text-zinc-600 dark:text-zinc-400">
         這週輪到 <span className="font-medium text-zinc-900 dark:text-zinc-50">{person.name}</span> 週六上班
-        {offDate ? `，目前補休 ${dayLabel(offDate)}` : "，這週沒有補休"}。
-        選「自動」由系統挑要做的時數最少的平日；選某一天就只休那天（不用另外登記休假，登記休假會變成休兩天，PT 時數變多）。
+        {offDate ? `，目前補休 ${dayLabel(offDate)}` : manual && manual === saturday ? "，這週是補班，不補休" : "，這週沒有補休"}。
+        選「自動」由系統挑要做的時數最少的平日；選某一天就只休那天（不用另外登記休假，登記休假會變成休兩天，PT 時數變多）；他這週六是補班、週一到週五照常上班就選「補班（不補休）」。
       </p>
       <div className="mt-2 flex flex-wrap items-center gap-2">
         <select value={manual} onChange={(e) => choose(e.target.value)} disabled={busy} aria-label="補休日" className={inputClass}>
@@ -68,6 +72,7 @@ export function DayOffPanel({
               {dayLabel(d)}
             </option>
           ))}
+          {saturday && <option value={saturday}>補班（不補休）</option>}
         </select>
         {busy && <span className="text-sm text-zinc-500">儲存中，重新試排要等一下…</span>}
       </div>

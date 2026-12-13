@@ -79,6 +79,7 @@ export default async function HourSchedulePreviewPage({ searchParams }: { search
   const hours = (id: string) => result.hoursByStaff[id] ?? 0;
   const dutyPerson = staff.find((s) => s.id === result.saturdayDuty?.ptId);
   const weekdays = days.filter((d) => new Date(`${d}T00:00:00`).getDay() !== 6);
+  const saturdayDate = days.find((d) => new Date(`${d}T00:00:00`).getDay() === 6) ?? null;
   const total = (type: string) => staff.filter((s) => s.employment_type === type).reduce((sum, s) => sum + hours(s.id), 0);
   const people = [...staff].sort(
     (a, b) =>
@@ -130,6 +131,7 @@ export default async function HourSchedulePreviewPage({ searchParams }: { search
       {dutyPerson && (
         <DayOffPanel
           weekdays={weekdays}
+          saturday={saturdayDate}
           person={{ id: dutyPerson.id, name: dutyPerson.name }}
           offDate={result.saturdayDuty?.offDate ?? null}
           chosen={input.dayOffs}
