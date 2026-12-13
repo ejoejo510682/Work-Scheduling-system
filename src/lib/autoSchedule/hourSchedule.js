@@ -1218,6 +1218,39 @@ function scheduleOnce(input) {
           }
         }
       }
+      // ④ 帶班的人那半天整段改做出貨，那時候在做出貨、沒人帶的人接手他原本的工作（例如 12/17 黃盈珊上午一倉改出貨、葉翠茹改做一倉）
+      const shipWin = new Set(win(shippingPos.id, date));
+      for (const l of staff.filter(isLead)) {
+        for (const m of [true, false]) {
+          if (![...gapSet].some((b) => isMorning(b) === m)) continue;
+          const mineL = [...cell(date, l.id)].filter(([b, q]) => isMorning(b) === m && shipWin.has(b) && q !== shippingPos.id && q !== printer?.id && posById.get(q)?.included_in_auto_schedule !== false && !isPinned(date, l.id, b));
+          if (!mineL.length) continue;
+          const snap = snapshotDay(date);
+          const touched = new Set([l]);
+          let ok = true;
+          for (const [b, q] of mineL) {
+            unassign(l, date, b);
+            // 已經接手的人先接；接了會跳回原本崗位的不接，那段就少排（一倉可以少排）
+            const cands = staff.filter((x) => !isLead(x) && gapSet.has(b) && cell(date, x.id).get(b) === shippingPos.id && !isPinned(date, x.id, b)).sort((x, y) => Number(touched.has(y)) - Number(touched.has(x)));
+            for (const n of cands) {
+              unassign(n, date, b);
+              if (canDo(n, q, date, b, { ignoreRemaining: true })) {
+                assign(n, date, b, q);
+                if (seqOk(n)) {
+                  touched.add(n);
+                  break;
+                }
+                unassign(n, date, b);
+              }
+              assign(n, date, b, shippingPos.id);
+            }
+            if ((ok = ok && canDo(l, shippingPos.id, date, b, { ignoreRemaining: true }))) assign(l, date, b, shippingPos.id);
+          }
+          const after = ok && [...touched].every(seqOk) ? state() : null;
+          if (after && okVs(after, before, best?.after)) best = { after, snap: snapshotDay(date) };
+          restoreDay(date, snap);
+        }
+      }
       // ③ 整天的班對調：B組的人做沒人帶那位的班，那位做 B組的人的班（例如 12/26 李睿懷整天無包裝，換去出貨）
       const avail = (x) => new Set(availableBlocks(x, date));
       const plain = (x) => cell(date, x.id).size > 0 && !isFullTime(x) && x.id !== driver?.id && !learners.includes(x) && !pinnedDay(date, x.id) && !taskOn(x, date);
@@ -1759,7 +1792,7 @@ function scheduleOnce(input) {
       const need = W.length * k;
       const left = remaining.get(k2(d, p.id)) || 0;
       // 時數不夠整天都這麼多人：上午、下午各有 2 小時夠人、沒有沒人的時段就好，不提醒
-      if (need > total && left === 0) {
+      if (need > total && left <= 0) {
         const thin = [true, false].filter((m) => halfPaired(d, p.id, m) < halfPairTarget(d, p.id, m));
         const empty = runs.filter((r) => r.n === 0);
         if (thin.length === 0 && empty.length === 0) continue;
