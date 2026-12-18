@@ -1306,6 +1306,71 @@ function scheduleOnce(input) {
     }
   }
 
+  // 正職盡量排滿（2026-12-18 Cynthia）：正職有空的時間 ① 接手 PT 班頭或班尾那段（PT 少排，還要 3 小時以上或整天不排）
+  // ② 接不到就做他那天已經在做的崗位（超過崗位時數也做）。人數搭配、帶班、無包裝、零頭都不能變差
+  function fullTimeFill(date) {
+    const seqOk = (x) => {
+      const [first] = cell(date, x.id);
+      return !first || keepsSequence(x, date, first[0], first[1]);
+    };
+    const idleOf = (f) => availableBlocks(f, date).filter((b) => !cell(date, f.id).has(b));
+    const workers = fullTimers.filter((f) => cell(date, f.id).size > 0 && !pinnedDay(date, f.id));
+    const ptBlocks = () => staff.filter((x) => !isFullTime(x)).reduce((n, x) => n + cell(date, x.id).size, 0);
+    const state = () => ({ idle: workers.reduce((n, f) => n + idleOf(f).length, 0), pt: ptBlocks(), gaps: leadGapBlocks(date).length, holes: tailHoles(date), pair: pairDeficit(date), frags: fragments(date).length, orphans: orphans(date), handoffs: positions.reduce((n, p) => n + handoffGaps(date, p.id), 0) });
+    const notWorse = (a, b) => a.gaps <= b.gaps && a.holes <= b.holes && a.pair <= b.pair && a.frags <= b.frags && a.orphans <= b.orphans && a.handoffs <= b.handoffs;
+    const auto = (q) => q && q !== printer?.id && posById.get(q)?.included_in_auto_schedule !== false;
+    for (let round = 0; round < 40; round++) {
+      const before = state();
+      if (before.idle === 0) return;
+      let best = null;
+      const consider = (after, snap) => {
+        if (after && notWorse(after, before) && after.idle < before.idle && after.pt <= before.pt && (!best || after.pt < best.after.pt || (after.pt === best.after.pt && after.idle < best.after.idle))) best = { after, snap };
+      };
+      for (const f of workers) {
+        const idle = new Set(idleOf(f));
+        for (const x of staff.filter((v) => !isFullTime(v) && cell(date, v.id).size > 0)) {
+          const xs = [...cell(date, x.id).keys()].sort((a, b) => a - b);
+          // 從班頭或班尾往內拿連續一段，那段 f 都有空
+          for (const side of [xs, [...xs].reverse()]) {
+            for (let k = 1; k <= xs.length; k++) {
+              const take = side.slice(0, k);
+              if (!idle.has(take[k - 1]) || isPinned(date, x.id, take[k - 1]) || !auto(cell(date, x.id).get(take[k - 1]))) break;
+              const left = xs.length - k;
+              if (left > 0 && left < PT_MIN_BLOCKS) continue;
+              const snap = snapshotDay(date);
+              let ok = true;
+              for (const b of take) {
+                const q = cell(date, x.id).get(b);
+                unassign(x, date, b);
+                if ((ok = ok && canDo(f, q, date, b, { ignoreRemaining: true }))) assign(f, date, b, q);
+              }
+              const after = ok && seqOk(f) && seqOk(x) && lunchOk([...cell(date, x.id).keys()]) ? state() : null;
+              consider(after, after && snapshotDay(date));
+              restoreDay(date, snap);
+            }
+          }
+        }
+      }
+      if (!best) {
+        // 接不到 PT 的班：接著做前後同一個崗位
+        for (const f of workers) {
+          for (const b of idleOf(f)) {
+            const near = [b - BLOCK, b + BLOCK, b === AFTERNOON_BLOCKS[0] ? LUNCH_START - BLOCK : null, b === LUNCH_START - BLOCK ? AFTERNOON_BLOCKS[0] : null].map((n) => n !== null && cell(date, f.id).get(n)).filter(auto);
+            for (const q of new Set(near)) {
+              if (!canDo(f, q, date, b, { ignoreRemaining: true }) || !keepsSequence(f, date, b, q)) continue;
+              const snap = snapshotDay(date);
+              assign(f, date, b, q);
+              consider(state(), snapshotDay(date));
+              restoreDay(date, snap);
+            }
+          }
+        }
+      }
+      if (!best) return;
+      restoreDay(date, best.snap);
+    }
+  }
+
   function tailFill(date) {
     if (!tailPos || date === saturday || !(cap.get(k2(date, tailPos.id)) > 0)) return;
     const W = [...win(tailPos.id, date)].sort((a, b) => a - b);
@@ -1732,6 +1797,13 @@ function scheduleOnce(input) {
   if (input.pairUp) for (const d of openDates) tailFill(d);
   if (input.pairUp) for (const d of openDates) concentrateTail(d);
   if (input.pairUp) for (const d of openDates) leadFill(d);
+  if (input.pairUp) for (const d of openDates) fullTimeFill(d);
+  // 正職補滿了，原本「沒有工作」的提醒拿掉
+  for (let i = warnings.length - 1; i >= 0; i--) {
+    const w = warnings[i];
+    const f = w.type === "surplus" && fullTimers.find((x) => x.id === w.ptId);
+    if (f && availableBlocks(f, w.date).every((b) => cell(w.date, f.id).has(b))) warnings.splice(i, 1);
+  }
   for (const { date, f, p, half } of flips) {
     const idle = availableBlocks(f, date).filter((b) => !cell(date, f.id).has(b));
     const i = warnings.findIndex((w) => w.type === "surplus" && w.date === date && w.ptId === f.id);
