@@ -450,6 +450,10 @@ function scheduleOnce(input) {
       const share = Math.floor(total / people.length) + (i < total % people.length ? 1 : 0);
       for (const b of taskPlan(s, req, pos, times, share)) assign(s, req.date, b, pos.id);
     });
+    // 一人主導、一人輔助，主導的要三級（2026-12-18 Cynthia 選 A）；系統補人時已經先挑三級，登記的人都不是三級才提醒
+    if (people.length && !people.some((id) => level(id, pos.id) === 3)) {
+      warnings.push({ type: "task", date: req.date, message: `${dayLabel(req.date)} ${req.slot}「${pos.name}」登記的人都不是三級，沒有人主導，請確認` });
+    }
   }
 
   // ── 1b. 臨時指定：指定某人某天某段時間做某個崗位，先放進去、之後的調整都不動，其他人照規則排在旁邊
@@ -1309,6 +1313,65 @@ function scheduleOnce(input) {
     }
   }
 
+  // 主導任務的 PT 那天至少 3 小時（2026-12-18 Cynthia 選乙：批發兩人一起做、時數照舊平分，做完接著排別的工作）：
+  // 其他崗位都排滿了，就跟另一位 PT 一起重找班，從他那裡拿時數過來。PT 總時數不加、缺的總時數不變多，其他各項不變差
+  // 只看主導的人（那天做的任務他是三級）；輔助的人時間短沒關係（2026-12-18 Cynthia：李信賢只做箱出貨和批發輔助）
+  const shortTaskers = (date) => staff.filter((x) => !isFullTime(x) && !learners.includes(x) && x.id !== driver?.id && cell(date, x.id).size < PT_MIN_BLOCKS && [...cell(date, x.id).values()].some((id) => posById.get(id)?.included_in_auto_schedule === false && level(x.id, id) === 3));
+  function taskMinFill(date) {
+    const ptBlocks = () => staff.filter((x) => !isFullTime(x)).reduce((n, x) => n + cell(date, x.id).size, 0);
+    const state = () => ({ shortTask: shortTaskers(date).length, pt: ptBlocks(), short: positions.reduce((n, p) => n + countedLeft(date, p), 0), over: overCap(date), gaps: leadGapBlocks(date).length, holes: tailHoles(date), pair: pairDeficit(date), frags: fragments(date).length, orphans: orphans(date), handoffs: positions.reduce((n, p) => n + handoffGaps(date, p.id), 0) });
+    const isTask = (id) => posById.get(id)?.included_in_auto_schedule === false;
+    const room = (z) => Math.min(dayMaxBlocks(z), weeklyMaxBlocks(z) - weekBlocks.get(z.id) + cell(date, z.id).size);
+    for (let round = 0; round < 10; round++) {
+      const before = state();
+      if (before.shortTask === 0) return;
+      let best = null;
+      for (const x of shortTaskers(date)) {
+        if ([...cell(date, x.id).keys()].some((b) => isPinned(date, x.id, b))) continue;
+        for (const y of staff.filter((v) => v !== x && !isFullTime(v) && !learners.includes(v) && v.id !== driver?.id && cell(date, v.id).size > 0 && !pinnedDay(date, v.id))) {
+          // 他的班從 3 小時試到最長，留時間給 y；y 先找、他後找也試
+          for (let len = PT_MIN_BLOCKS; len <= room(x); len++) {
+           for (const yFirst of [false, true]) {
+          const snap = snapshotDay(date);
+          for (const [b, id] of [...cell(date, y.id)]) if (!isTask(id)) unassign(y, date, b);
+          const place = (z, max) => {
+            const sz = bestShift(z, date, max, false);
+            if (sz) for (const [b, posId] of sz) if (!cell(date, z.id).has(b)) assign(z, date, b, posId);
+            return sz;
+          };
+          if (yFirst) place(y, room(y));
+          const sx = place(x, len);
+          // 同一天另一位任務時數不夠的人也一起找（例如批發兩人都只有 1.5 小時）
+          if (sx) for (const z of shortTaskers(date)) if (z !== y) place(z, room(z));
+          if (sx && !yFirst) place(y, room(y));
+          const a = sx ? state() : null;
+          if (
+            a &&
+            cell(date, x.id).size >= PT_MIN_BLOCKS &&
+            a.shortTask < before.shortTask &&
+            a.pt <= before.pt &&
+            a.short <= before.short &&
+            a.over <= before.over &&
+            a.gaps <= before.gaps &&
+            a.holes <= before.holes &&
+            a.pair <= before.pair &&
+            a.frags <= before.frags &&
+            a.orphans <= before.orphans &&
+            a.handoffs <= before.handoffs &&
+            (!best || a.shortTask < best.a.shortTask || (a.shortTask === best.a.shortTask && a.short + a.pt < best.a.short + best.a.pt))
+          ) {
+            best = { a, snap: snapshotDay(date) };
+          }
+          restoreDay(date, snap);
+           }
+          }
+        }
+      }
+      if (!best) return;
+      restoreDay(date, best.snap);
+    }
+  }
+
   // 正職盡量排滿（2026-12-18 Cynthia）：正職有空的時間 ① 接手 PT 班頭或班尾那段（PT 少排，還要 3 小時以上或整天不排）
   // ② 接不到就做他那天已經在做、還沒排滿上限的崗位。人數搭配、帶班、無包裝、零頭都不能變差
   function fullTimeFill(date) {
@@ -1372,6 +1435,126 @@ function scheduleOnce(input) {
       if (!best) return;
       restoreDay(date, best.snap);
     }
+  }
+
+  // 正職上午、下午換崗位（2026-12-20 Cynthia：12/24 黃盈珊改上午出貨、下午一倉，王瀞玉下午改做無包裝）：
+  // 正職半天改做另一個崗位（可以跟另一位正職同時做），PT 整天重找班。PT 時數變少（一樣多時正職沒事的時間或人數不夠的時段變少）、
+  // 其他條件都沒變差才用
+  const swappedDays = new Set();
+  function fullTimeSwap(date) {
+    if (date === saturday) return;
+    const auto = (q) => q && q !== printer?.id && posById.get(q)?.included_in_auto_schedule !== false;
+    const flex = fullTimers.filter((f) => cell(date, f.id).size > 0 && !pinnedDay(date, f.id) && !(officePos && mains(f).includes(officePos.id)));
+    const idleOf = (f) => availableBlocks(f, date).filter((b) => !cell(date, f.id).has(b));
+    const ptBlocks = () => staff.filter((x) => !isFullTime(x)).reduce((n, x) => n + cell(date, x.id).size, 0);
+    const state = () => ({ pt: ptBlocks(), idle: flex.reduce((n, f) => n + idleOf(f).length, 0), over: overCap(date), short: positions.reduce((n, p) => n + countedLeft(date, p), 0), gaps: leadGapBlocks(date).length, holes: tailHoles(date), pair: pairDeficit(date), frags: fragments(date).length, orphans: orphans(date), handoffs: positions.reduce((n, p) => n + handoffGaps(date, p.id), 0) });
+    const before = state();
+    if (before.idle === 0 && before.pair === 0) return;
+    // 那半天改做一個他現在那半天沒在做、而且有 PT 在做、還沒排滿，或另一位會做別的崗位的正職在做的崗位
+    // （連陳軒只會二倉，二倉不用試）
+    const versatile = (g) => autoPositionIds.filter((q) => auto(q) && level(g.id, q) >= 2).length >= 2;
+    const ptPositions = new Set(staff.filter((x) => !isFullTime(x) || (flex.includes(x) && versatile(x))).flatMap((x) => [...cell(date, x.id).values()]));
+    const halfMoves = (f, morning) => {
+      const now = new Set([...cell(date, f.id)].filter(([b]) => isMorning(b) === morning).map(([, id]) => id));
+      fullTimeOverlapOk = true;
+      const qs = autoPositionIds.filter((q) => auto(q) && !now.has(q) && (ptPositions.has(q) || (remaining.get(k2(date, q)) || 0) > 0) && [...win(q, date)].some((b) => isMorning(b) === morning && canDo(f, q, date, b, { ignoreRemaining: true })));
+      fullTimeOverlapOk = false;
+      return [null, ...qs];
+    };
+    const plans = flex.map((f) => halfMoves(f, true).flatMap((m) => halfMoves(f, false).map((a) => ({ f, m, a }))).filter((x) => x.m || x.a));
+    if (!plans.some((ps) => ps.length)) return;
+    // 每位正職各挑一種（或不換），組合起來
+    let combos = [[]];
+    for (const ps of plans) combos = combos.flatMap((c) => [c, ...ps.map((x) => [...c, x])]);
+    combos = combos.filter((c) => c.length);
+    const regular = (x) => !isFullTime(x) && x.id !== driver?.id && !learners.includes(x);
+    const isTask = (id) => posById.get(id)?.included_in_auto_schedule === false;
+    const clearPts = () => {
+      for (const x of staff.filter(regular)) for (const [b, id] of [...cell(date, x.id)]) if (!isTask(id) && !isPinned(date, x.id, b)) unassign(x, date, b);
+    };
+    const applyFullTime = (combo) => {
+      for (const { f, m, a } of combo) {
+        for (const [q, morning] of [[m, true], [a, false]]) {
+          if (!q) continue;
+          for (const [b, id] of [...cell(date, f.id)]) if (isMorning(b) === morning && auto(id) && !isPinned(date, f.id, b)) unassign(f, date, b);
+          fullTimeOverlapOk = true;
+          for (const b of availableBlocks(f, date)) if (isMorning(b) === morning && !cell(date, f.id).has(b) && canDo(f, q, date, b) && keepsSequence(f, date, b, q)) assign(f, date, b, q);
+          fullTimeOverlapOk = false;
+        }
+      }
+      for (const f of flex) {
+        for (const b of idleOf(f)) {
+          let q = pickPosition(f, date, b, mains(f));
+          if (!q) {
+            fullTimeOverlapOk = true;
+            q = pickPosition(f, date, b, mains(f));
+            fullTimeOverlapOk = false;
+          }
+          if (q) assign(f, date, b, q);
+        }
+      }
+    };
+    const placePts = () => {
+      const pts = staff
+        .filter((s) => regular(s) && !onLeave(s, date) && s.auto_schedule_weekdays !== false && (cell(date, s.id).size > 0 || workDays(s, date) < PT_MAX_DAYS))
+        .sort((a, b) => (ORDER_RANK[a.schedule_order] ?? 1) - (ORDER_RANK[b.schedule_order] ?? 1) || coversOpenHalves(b, date) - coversOpenHalves(a, date) || weekBlocks.get(a.id) - weekBlocks.get(b.id) || a.name.localeCompare(b.name, "zh-Hant"));
+      const place = (s) => {
+        const shift = bestShift(s, date, Math.min(dayMaxBlocks(s), weeklyMaxBlocks(s) - weekBlocks.get(s.id) + cell(date, s.id).size), false);
+        if (shift) for (const [b, posId] of shift) if (!cell(date, s.id).has(b)) assign(s, date, b, posId);
+        return !!shift;
+      };
+      pairAware = true;
+      leadAware = true;
+      for (const s of pts.filter((s) => !place(s))) place(s);
+      pairAware = false;
+      leadAware = false;
+    };
+    const start = snapshotDay(date);
+    // 每種先快速排一次 PT，缺的少、PT 時數少、人數不夠的少的前 6 種再做完整調整
+    const ranked = combos
+      .map((combo) => {
+        clearPts();
+        applyFullTime(combo);
+        placePts();
+        fixFragments(date);
+        const a = state();
+        restoreDay(date, start);
+        return { combo, a };
+      })
+      .filter(({ a }) => a.idle <= before.idle && a.pt <= before.pt)
+      .sort((x, y) => x.a.over + x.a.short - (y.a.over + y.a.short) || x.a.pt - y.a.pt || x.a.pair - y.a.pair)
+      .slice(0, 6);
+    // 人數搭配會記下「正職上午/下午改做某崗位」的提醒，沒用的試法要拿掉
+    const flipsOf = () => flips.filter((x) => x.date === date);
+    const setFlips = (list) => {
+      for (let i = flips.length - 1; i >= 0; i--) if (flips[i].date === date) flips.splice(i, 1);
+      flips.push(...list);
+    };
+    const startFlips = flipsOf();
+    let best = null;
+    for (const { combo } of ranked) {
+      setFlips([]);
+      clearPts();
+      applyFullTime(combo);
+      placePts();
+      fixFragments(date);
+      if (pairPositions.length) pairUp(date);
+      tailFill(date);
+      concentrateTail(date);
+      leadFill(date);
+      fullTimeFill(date);
+      const a = state();
+      const ok =
+        a.over <= before.over && a.short <= before.short && a.gaps <= before.gaps && a.holes <= before.holes && a.pair <= before.pair &&
+        a.frags <= before.frags && a.orphans <= before.orphans && a.handoffs <= before.handoffs && a.idle <= before.idle &&
+        (a.pt < before.pt || (a.pt === before.pt && (a.idle < before.idle || a.pair < before.pair)));
+      if (ok && (!best || a.pt < best.a.pt || (a.pt === best.a.pt && a.idle + a.pair < best.a.idle + best.a.pair))) best = { a, snap: snapshotDay(date), flips: flipsOf() };
+      restoreDay(date, start);
+    }
+    setFlips(best ? best.flips : startFlips);
+    if (!best) return;
+    restoreDay(date, best.snap);
+    swappedDays.add(date);
   }
 
   function tailFill(date) {
@@ -1800,7 +1983,14 @@ function scheduleOnce(input) {
   if (input.pairUp) for (const d of openDates) tailFill(d);
   if (input.pairUp) for (const d of openDates) concentrateTail(d);
   if (input.pairUp) for (const d of openDates) leadFill(d);
+  for (const d of openDates) taskMinFill(d);
   if (input.pairUp) for (const d of openDates) fullTimeFill(d);
+  if (input.pairUp) for (const d of openDates) fullTimeSwap(d);
+  for (const d of openDates) {
+    for (const x of shortTaskers(d)) {
+      warnings.push({ type: "task", date: d, ptId: x.id, message: `${dayLabel(d)} ${x.name} 只有任務 ${cell(d, x.id).size / 2} 小時，不到 3 小時（他會做的崗位都排滿了，跟別人換也換不過來）：請手動調整` });
+    }
+  }
   // 正職補過了，「沒有工作」的提醒照最後的班重算：補滿就拿掉
   for (let i = warnings.length - 1; i >= 0; i--) {
     const w = warnings[i];
@@ -1809,6 +1999,13 @@ function scheduleOnce(input) {
     const idle = availableBlocks(f, w.date).filter((b) => !cell(w.date, f.id).has(b));
     if (!idle.length) warnings.splice(i, 1);
     else w.message = w.message.replace(/有 [\d.]+ 小時沒有工作（[^起]*起/, `有 ${idle.length / 2} 小時沒有工作（${idle.map(fmt).join("、")} 起`);
+  }
+  for (const date of swappedDays) {
+    for (const f of fullTimers) {
+      const idle = availableBlocks(f, date).filter((b) => !cell(date, f.id).has(b));
+      if (!cell(date, f.id).size || !idle.length || warnings.some((w) => w.type === "surplus" && w.date === date && w.ptId === f.id)) continue;
+      warnings.push({ type: "surplus", date, ptId: f.id, message: `${dayLabel(date)} 正職 ${f.name} 有 ${idle.length / 2} 小時沒有工作（${idle.map(fmt).join("、")} 起；上午、下午換崗位後空出來的）` });
+    }
   }
   for (const { date, f, p, half } of flips) {
     const idle = availableBlocks(f, date).filter((b) => !cell(date, f.id).has(b));
