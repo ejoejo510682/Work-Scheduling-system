@@ -32,6 +32,13 @@ type Pt = {
   weekly_max_hours: number;
   learning_days_per_week: number | null;
   learning_hours: number | null;
+  shipping_lead: boolean;
+  daily_min_hours: number | null;
+  daily_max_hours: number | null;
+  learn_position_id: string | null;
+  learn_from: string | null;
+  learn_to: string | null;
+  learn_half: "上午" | "下午" | null;
 };
 
 type ScheduleOrder = "優先" | "一般" | "最後";
@@ -226,6 +233,9 @@ export function PtTable({
               <th className="px-3 py-2 whitespace-nowrap">主要崗位（新版）</th>
               <th className="px-3 py-2 whitespace-nowrap">每週最多時數（新版）</th>
               <th className="px-3 py-2 whitespace-nowrap">新人學習（新版）</th>
+              <th className="px-3 py-2 whitespace-nowrap">出貨帶班（新版）</th>
+              <th className="px-3 py-2 whitespace-nowrap">每天時數（新版）</th>
+              <th className="px-3 py-2 whitespace-nowrap">正職學新崗位（新版）</th>
               <th className="px-3 py-2">平日自動排班</th>
               <th className="px-3 py-2">平日正職印單</th>
               <th className="px-3 py-2">出貨優先日不支援出貨</th>
@@ -470,6 +480,131 @@ export function PtTable({
                   <td className="px-3 py-2">
                     <input
                       type="checkbox"
+                      checked={pt.shipping_lead}
+                      disabled={busy}
+                      onChange={() => updatePt(pt, { shipping_lead: !pt.shipping_lead })}
+                      aria-label={`${pt.name}出貨帶班`}
+                    />
+                  </td>
+                  <td className="px-3 py-2">
+                    {pt.employment_type === "PT" ? (
+                      <div className="flex items-center gap-1 whitespace-nowrap">
+                        <span className="text-zinc-500">最少</span>
+                        <input
+                          key={pt.daily_min_hours ?? ""}
+                          type="number"
+                          min={3}
+                          max={8}
+                          step={0.5}
+                          inputMode="decimal"
+                          defaultValue={pt.daily_min_hours ?? ""}
+                          placeholder="3"
+                          disabled={busy}
+                          onBlur={(e) => {
+                            const raw = e.target.value.trim();
+                            const hours = raw === "" ? null : Number(raw);
+                            if (hours === (pt.daily_min_hours == null ? null : Number(pt.daily_min_hours))) return;
+                            if (hours !== null && (!Number.isFinite(hours) || hours < 3 || hours > 8 || (hours * 2) % 1 !== 0)) {
+                              alert("每天時數要在 3～8 小時之間、以 0.5 小時為單位；空白＝照一般 PT");
+                              e.target.value = pt.daily_min_hours == null ? "" : String(pt.daily_min_hours);
+                              return;
+                            }
+                            updatePt(pt, { daily_min_hours: hours });
+                          }}
+                          aria-label={`${pt.name}每天最少時數`}
+                          className={`${selectClass} w-14`}
+                        />
+                        <span className="text-zinc-500">最多</span>
+                        <input
+                          key={pt.daily_max_hours ?? ""}
+                          type="number"
+                          min={3}
+                          max={8}
+                          step={0.5}
+                          inputMode="decimal"
+                          defaultValue={pt.daily_max_hours ?? ""}
+                          placeholder="6"
+                          disabled={busy}
+                          onBlur={(e) => {
+                            const raw = e.target.value.trim();
+                            const hours = raw === "" ? null : Number(raw);
+                            if (hours === (pt.daily_max_hours == null ? null : Number(pt.daily_max_hours))) return;
+                            if (hours !== null && (!Number.isFinite(hours) || hours < 3 || hours > 8 || (hours * 2) % 1 !== 0)) {
+                              alert("每天時數要在 3～8 小時之間、以 0.5 小時為單位；空白＝照一般 PT");
+                              e.target.value = pt.daily_max_hours == null ? "" : String(pt.daily_max_hours);
+                              return;
+                            }
+                            updatePt(pt, { daily_max_hours: hours });
+                          }}
+                          aria-label={`${pt.name}每天最多時數`}
+                          className={`${selectClass} w-14`}
+                        />
+                      </div>
+                    ) : (
+                      <span className="text-zinc-400">—</span>
+                    )}
+                  </td>
+                  <td className="px-3 py-2">
+                    {pt.employment_type === "正職" ? (
+                      <div className="flex items-center gap-1 whitespace-nowrap">
+                        <select
+                          value={pt.learn_position_id ?? ""}
+                          disabled={busy}
+                          onChange={(e) =>
+                            updatePt(
+                              pt,
+                              e.target.value ? { learn_position_id: e.target.value } : { learn_position_id: null, learn_from: null, learn_to: null, learn_half: null },
+                            )
+                          }
+                          aria-label={`${pt.name}學新崗位`}
+                          className={selectClass}
+                        >
+                          <option value="">不用</option>
+                          {hourPositions.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.name}
+                            </option>
+                          ))}
+                        </select>
+                        {pt.learn_position_id && (
+                          <>
+                            <input
+                              type="date"
+                              value={pt.learn_from ?? ""}
+                              disabled={busy}
+                              onChange={(e) => updatePt(pt, { learn_from: e.target.value || null })}
+                              aria-label={`${pt.name}學新崗位開始日`}
+                              className={selectClass}
+                            />
+                            <span className="text-zinc-500">～</span>
+                            <input
+                              type="date"
+                              value={pt.learn_to ?? ""}
+                              disabled={busy}
+                              onChange={(e) => updatePt(pt, { learn_to: e.target.value || null })}
+                              aria-label={`${pt.name}學新崗位結束日`}
+                              className={selectClass}
+                            />
+                            <select
+                              value={pt.learn_half ?? "上午"}
+                              disabled={busy}
+                              onChange={(e) => updatePt(pt, { learn_half: e.target.value as "上午" | "下午" })}
+                              aria-label={`${pt.name}學新崗位時段`}
+                              className={selectClass}
+                            >
+                              <option value="上午">上午學</option>
+                              <option value="下午">下午學</option>
+                            </select>
+                          </>
+                        )}
+                      </div>
+                    ) : (
+                      <span className="text-zinc-400">—</span>
+                    )}
+                  </td>
+                  <td className="px-3 py-2">
+                    <input
+                      type="checkbox"
                       checked={pt.auto_schedule_weekdays}
                       disabled={busy}
                       onChange={() => updatePt(pt, { auto_schedule_weekdays: !pt.auto_schedule_weekdays })}
@@ -567,6 +702,24 @@ export function PtTable({
           <dt className="inline font-medium text-zinc-900 dark:text-zinc-50">新人學習（新版）：</dt>
           <dd className="inline">
             新人在能力等級把要學的新版崗位設二級，這裡選每週學幾天、每次學幾小時。新版排班在學習日把他排在當天做這個崗位的三級老手旁邊，同一段時間跟著做；學習時數另外加在崗位上限上面，不會佔掉崗位的時數。新人只排學習和本週任務（例如處理批發訂單），不排一般的班；排不滿天數時試排頁會提醒。
+          </dd>
+        </div>
+        <div>
+          <dt className="inline font-medium text-zinc-900 dark:text-zinc-50">出貨帶班（新版）：</dt>
+          <dd className="inline">
+            出貨每個有人做的時段，至少要有一位勾了的人在做。都沒人勾時照舊：正職或 B組 PT 都算。
+          </dd>
+        </div>
+        <div>
+          <dt className="inline font-medium text-zinc-900 dark:text-zinc-50">每天時數（新版）：</dt>
+          <dd className="inline">
+            PT 單獨設每天最少、最多幾小時（空白＝一般 PT 3～6 小時）。最多超過 6 小時的人，一天裡可以回到做過的崗位一次（例如上午出貨、下午箱出貨、再回出貨），也不會在「時數平均」時把班讓給別人；排不到最少時數時照一般 3 小時起排。
+          </dd>
+        </div>
+        <div>
+          <dt className="inline font-medium text-zinc-900 dark:text-zinc-50">正職學新崗位（新版）：</dt>
+          <dd className="inline">
+            選崗位、期間和上午或下午學，期間每個平日排半天學（上午學時 8:30 印訂單照常自己印），學習時數另外加在崗位上限上面，原本做的人照做。選的那半天出貨沒有別的「出貨帶班」的人時改另一半天學；兩邊都沒有就那天不學，試排頁會提醒。週六、補休日、出貨優先日不排學習。
           </dd>
         </div>
         <div>

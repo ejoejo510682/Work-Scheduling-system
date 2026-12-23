@@ -105,6 +105,8 @@ function scheduleOnce(input) {
   const driverPos = positions.find((p) => p.name === "車趟");
   const officePos = positions.find((p) => p.name === "內勤窗口");
   const shippingPos = positions.find((p) => p.name === "出貨");
+  // 專職內勤：主要崗位只有內勤窗口（許庭瑄）。主要崗位還有別的崗位的人（王瀞玉出貨＋內勤窗口）照一般正職排（2026-12-21 Cynthia 選 C）
+  const officeOnly = (s) => !!officePos && mains(s).includes(officePos.id) && mains(s).every((id) => id === officePos.id || id === printer?.id);
   // 主要崗位全部是正職的崗位（出貨除外），正職請假時只能由別的正職代（Cynthia 2026-11-26）
   const fullTimeOnly = new Set(
     positions
@@ -262,7 +264,9 @@ function scheduleOnce(input) {
   // 排超過崗位上限的格數（任務不算）：最後調整都不能讓它變多（2026-12-18 Cynthia：不要排超過每個崗位的上限時數）
   const overCap = (date) => positions.reduce((n, p) => n + (p.included_in_auto_schedule === false ? 0 : Math.max(0, -(remaining.get(k2(date, p.id)) || 0))), 0);
   // 出貨每個有人做的時段，至少一位是正職或 B組（週六多的那組）PT 帶（2026-12-13 Cynthia 選 A：每半小時都要有）
-  const isLead = (s) => isFullTime(s) || s.saturday_group === "多";
+  // 人員設定有勾「出貨帶班」就只算勾的人（2026-12-23 Cynthia 選 A：王瀞玉、黃盈珊、李睿懷，黃依婷不算）
+  const leadSet = staff.some((s) => s.shipping_lead);
+  const isLead = (s) => (leadSet ? !!s.shipping_lead : isFullTime(s) || s.saturday_group === "多");
   const leadGapBlocks = (date) => {
     if (!shippingPos) return [];
     const out = [];
@@ -300,14 +304,15 @@ function scheduleOnce(input) {
     if (p.gender_restriction && p.gender_restriction !== s.gender) return false;
     if (!isFullTime(s) && fullTimeOnly.has(posId)) return false;
     // 內勤的人只做內勤（和印訂單），不排別的工作（2026-11-28 Cynthia）
-    if (officePos && mains(s).includes(officePos.id) && posId !== officePos.id && posId !== printer?.id) return false;
+    if (officeOnly(s) && posId !== officePos.id && posId !== printer?.id) return false;
     if (!ignoreRemaining && (remaining.get(k2(date, posId)) || 0) <= 0) return false;
     if (!ignoreRemaining && !halfHasRoom(p, date, block)) return false;
     if (lv === 2 && !alone && !someoneLevel3At(date, posId, block)) return false;
     if (isFullTime(s) && p.included_in_auto_schedule !== false && !fullTimeOverlapOk) {
       const half = fullTimeHalf.get(`${date}|${s.id}|${posId}`);
       if (half !== undefined && half !== isMorning(block)) return false;
-      if (fullTimers.some((x) => x.id !== s.id && grid.get(k2(date, x.id))?.get(block) === posId)) return false;
+      // 另一位正職是臨時指定的（例如王瀞玉學內勤）不算，原本的人照做（2026-12-21 Cynthia）
+      if (fullTimers.some((x) => x.id !== s.id && grid.get(k2(date, x.id))?.get(block) === posId && !isPinned(date, x.id, block))) return false;
     }
     return true;
   };
@@ -343,14 +348,20 @@ function scheduleOnce(input) {
     const runs = [];
     const late = new Set(); // 9:00 以後還有做的崗位
     let prev;
+    const long = dayMaxBlocks(s) > PT_MAX_BLOCKS;
     for (const b of ALL_BLOCKS) {
       const id = b === block ? posId : mine.get(b);
       if (id === undefined) continue;
+      // 每天時數超過 6 小時的人，臨時指定的格子不算換崗位（2026-12-23 Cynthia：李睿懷 10:30-11:30 帶阿信、13:30-14:00 箱出貨，其他時間出貨）
+      if (long && b !== block && isPinned(date, s.id, b)) continue;
       if (id !== prev) runs.push((prev = id));
       if (b >= FULL_TIME_EARLY_END) late.add(id);
     }
     const earlyOnly = (id) => isFullTime(s) && !late.has(id);
-    return new Set(runs).size === runs.length && runs.filter((id) => id !== printer?.id && !earlyOnly(id)).length <= MAX_POSITIONS_PER_DAY;
+    const counted = runs.filter((id) => id !== printer?.id && !earlyOnly(id));
+    // 每天時數設超過 6 小時的 PT 可以回到做過的崗位一次（2026-12-23 Cynthia：李睿懷上午出貨、下午箱出貨、再回出貨）
+    if (dayMaxBlocks(s) > PT_MAX_BLOCKS) return new Set(counted).size <= MAX_POSITIONS_PER_DAY && counted.length <= MAX_POSITIONS_PER_DAY + 1;
+    return new Set(runs).size === runs.length && counted.length <= MAX_POSITIONS_PER_DAY;
   };
   const autoPositionIds = positions.filter((p) => p.included_in_auto_schedule !== false).map((p) => p.id);
   // 這格可以排的崗位，照優先順序：主要崗位（最缺人的先）→ 其他會做的崗位（三級先）
@@ -478,6 +489,67 @@ function scheduleOnce(input) {
   const isPinned = (date, ptId, b) => pins.has(`${date}|${ptId}|${b}`);
   const pinnedDay = (date, ptId) => pinnedPositions.has(k2(date, ptId));
 
+  // ── 1c. 正職學新崗位（2026-12-23 Cynthia：許庭瑄 3 月離職，王瀞玉一月學內勤）：設定期間每個平日排半天學習，上午優先
+  // （8:30 印訂單照常自己印；出貨優先日不學），跟臨時指定一樣先放、之後不動；學習時數另外加在崗位上限上面，原本做的人照做。
+  // 那半天出貨沒有別的帶班的人（有勾「出貨帶班」的人都休假）就改另一半天；兩邊都沒有就那天不學、提醒
+  for (const s of staff.filter((x) => isFullTime(x) && x.learn_position_id && posById.has(x.learn_position_id))) {
+    const p = posById.get(s.learn_position_id);
+    for (const date of openDates) {
+      if (date === saturday || (s.learn_from && date < s.learn_from) || (s.learn_to && date > s.learn_to)) continue;
+      // 出貨優先日不學、整天照常排（2026-12-23 Cynthia 選 B）
+      if (!fullTimeWorks(s, date) || pinnedDay(date, s.id) || isPriorityShippingDay(date, input.specialDates).isPriority) continue;
+      const shipWin = shippingPos ? win(shippingPos.id, date) || new Set() : new Set();
+      // 學習時段出貨要有別的帶班的人：那幾格別的帶班的人都沒空、或被臨時指定去做別的，就留在出貨不學（2026-12-23 Cynthia：
+      // 內勤上午事情多、上午學；黃盈珊休假、李睿懷 10:30-11:30、13:30-14:00 被指定箱出貨的日子，王瀞玉上午帶出貨、下午 14:00 起學）
+      const covered = (b) =>
+        !leadSet ||
+        !shipWin.has(b) ||
+        staff.some(
+          (x) =>
+            x.id !== s.id &&
+            isLead(x) &&
+            (isFullTime(x) ? fullTimeWorks(x, date) : x.auto_schedule_weekdays !== false) &&
+            availableBlocks(x, date).includes(b) &&
+            (!cell(date, x.id).has(b) || cell(date, x.id).get(b) === shippingPos.id),
+        );
+      const printWin = printer && level(s.id, printer.id) >= 2 ? win(printer.id, date) || new Set() : new Set();
+      // 那半天能學的格子：連續、都有別人帶出貨的最長一段
+      const blocksOf = (m) => {
+        const all = [...(win(p.id, date) || [])].filter((b) => isMorning(b) === m && !printWin.has(b) && availableBlocks(s, date).includes(b) && !cell(date, s.id).has(b)).sort((a, b) => a - b);
+        let best = [];
+        let run = [];
+        for (const b of all) {
+          run = covered(b) && (!run.length || b - run[run.length - 1] === BLOCK) ? [...run, b] : covered(b) ? [b] : [];
+          if (run.length > best.length) best = run;
+        }
+        return { all, best };
+      };
+      const order = s.learn_half === "下午" ? [false, true] : [true, false];
+      const opts = order.map((m) => ({ m, ...blocksOf(m) }));
+      // 選的那半天都有人帶就學那半天，不然挑能學比較久的半天，至少 2 小時
+      const pick = opts[0].all.length && opts[0].best.length === opts[0].all.length ? opts[0] : [...opts].sort((a, b) => b.best.length - a.best.length)[0];
+      const half = pick.best.length >= 4 ? pick.m : undefined;
+      if (half === undefined) {
+        warnings.push({ type: "override", date, ptId: s.id, message: `${dayLabel(date)} ${s.name} 上午、下午都沒有別的出貨帶班的人，這天不排學${p.name}，整天照常排` });
+        continue;
+      }
+      if (half !== order[0] || pick.best.length < pick.all.length) {
+        const r = pick.best;
+        warnings.push({ type: "override", date, ptId: s.id, message: `${dayLabel(date)} ${s.name} ${order[0] ? "上午" : "下午"}出貨沒有別的帶班的人，學${p.name}改成 ${fmt(r[0])}-${fmt(r[r.length - 1] + BLOCK)}` });
+      }
+      const blocks = pick.best;
+      for (const b of blocks) {
+        assign(s, date, b, p.id);
+        pins.add(`${date}|${s.id}|${b}`);
+      }
+      const key = k2(date, p.id);
+      remaining.set(key, (remaining.get(key) || 0) + blocks.length);
+      cap.set(key, (cap.get(key) || 0) + blocks.length);
+      const k = k2(date, s.id);
+      pinnedPositions.set(k, new Set([...(pinnedPositions.get(k) || []), p.id]));
+    }
+  }
+
   // 任務沒指定人、或指定的人數不夠時，可以補的 PT：會做（二級要有三級的人一起）、那段時間都有空、
   // 加上任務一天不超過 6 小時、一週不超過 5 天；車趟的人那天車趟有時數就不挑（2026-11-29 Cynthia：只挑 PT）
   const taskOpenings = (input.taskRequests || []).flatMap((req, index) => {
@@ -497,7 +569,7 @@ function scheduleOnce(input) {
       .filter((x) => {
         const mine = cell(req.date, x.id);
         const days = openDates.filter((d) => d !== req.date && grid.get(k2(d, x.id))?.size).length;
-        return taskPlan(x, req, pos, times, share).length === share && mine.size + share <= PT_MAX_BLOCKS && days < PT_MAX_DAYS;
+        return taskPlan(x, req, pos, times, share).length === share && mine.size + share <= dayMaxBlocks(x) && days < PT_MAX_DAYS;
       })
       .map((x) => x.id);
     return [{ index, date: req.date, label: `${dayLabel(req.date)} ${req.slot}「${pos.name}」`, missing, filled: people.length, candidates }];
@@ -581,7 +653,7 @@ function scheduleOnce(input) {
 
     // ── 2. 印訂單：內勤先，不行再找會印的正職
     if (printer) {
-      const printers = [...fullTimers].sort((a, b) => Number(!mains(b).includes(officePos?.id)) - Number(!mains(a).includes(officePos?.id)) || a.name.localeCompare(b.name, "zh-Hant"));
+      const printers = [...fullTimers].sort((a, b) => Number(!officeOnly(b)) - Number(!officeOnly(a)) || a.name.localeCompare(b.name, "zh-Hant"));
       for (const b of win(printer.id, date)) {
         const who = printers.find((s) => availableBlocks(s, date).includes(b) && !cell(date, s.id).has(b) && canDo(s, printer.id, date, b));
         if (who) assign(who, date, b, printer.id);
@@ -647,7 +719,7 @@ function scheduleOnce(input) {
     for (const p of positions.filter((q) => q.included_in_auto_schedule !== false && q.id !== printer?.id)) {
       const w = [...win(p.id, date)];
       if (!w.some(isMorning) || w.every(isMorning)) continue;
-      const able = fullTimers.filter((s) => level(s.id, p.id) >= 2 && !(officePos && mains(s).includes(officePos.id) && p.id !== officePos.id));
+      const able = fullTimers.filter((s) => level(s.id, p.id) >= 2 && !(officeOnly(s) && p.id !== officePos.id));
       for (const a of able) for (const b of able) if (a !== b) splits.push({ p, morning: a, afternoon: b });
     }
     const setSplit = (split) => {
@@ -702,6 +774,8 @@ function scheduleOnce(input) {
         if (date === saturday) return saturdayRank(a) - saturdayRank(b);
         return (
           (ORDER_RANK[a.schedule_order] ?? 1) - (ORDER_RANK[b.schedule_order] ?? 1) ||
+          // 有設每天最少時數的人同順位裡先排（2026-12-23：李睿懷週五時數最多、排到最後，出貨已經被排滿）
+          Number(!!b.daily_min_hours) - Number(!!a.daily_min_hours) ||
           coversOpenHalves(b, date) - coversOpenHalves(a, date) ||
           weekBlocks.get(a.id) - weekBlocks.get(b.id) ||
           a.name.localeCompare(b.name, "zh-Hant")
@@ -862,6 +936,8 @@ function scheduleOnce(input) {
           const saved = boosted;
           boosted = new Set([p.id]);
           const wasWorking = cell(date, x.id).size > 0;
+          // 有設每天最少時數的人讓完還要排得到那麼多（2026-12-23：李睿懷 7 小時被讓成 5 小時）
+          const yMin = Math.min(cell(date, y.id).size, dayMinBlocks(y));
           for (const b of [...cell(date, y.id).keys()]) unassign(y, date, b);
           for (const b of [...cell(date, x.id).keys()]) unassign(x, date, b);
           const xLeft = weeklyMaxBlocks(x) - weekBlocks.get(x.id);
@@ -872,7 +948,7 @@ function scheduleOnce(input) {
             const yLeft = weeklyMaxBlocks(y) - weekBlocks.get(y.id);
             const yShift = bestShift(y, date, Math.min(dayMaxBlocks(y), yLeft), false);
             if (yShift) for (const [b, posId] of yShift) assign(y, date, b, posId);
-            done = !!yShift && shortBlocks(date) < before;
+            done = !!yShift && cell(date, y.id).size >= yMin && shortBlocks(date) < before;
           }
           boosted = saved;
           if (done) break;
@@ -956,8 +1032,15 @@ function scheduleOnce(input) {
     for (const p of positions) {
       const key = k2(date, p.id);
       const total = cap.get(key) || 0;
-      if (p.included_in_auto_schedule === false || total === 0 || total >= PT_MIN_BLOCKS || remaining.get(key) !== total) continue;
+      if (p.included_in_auto_schedule === false || total === 0 || remaining.get(key) !== total) continue;
       const W = [...win(p.id, date)].sort((a, b) => a - b);
+      // 崗位時間本身湊不成一般的班時，上限 3 小時以上也一樣排短班（2026-12-23：箱出貨上午 2 小時、下午 1.5 小時，跨午休要各 2 小時；
+      // 出貨優先日箱出貨 4 小時、李睿懷整天帶出貨，由李信賢做）
+      const am = W.filter((b) => isMorning(b)).length;
+      const pm = W.length - am;
+      const regularFits = am >= PT_MIN_BLOCKS || pm >= PT_MIN_BLOCKS || (am >= LUNCH_SIDE_MIN_BLOCKS && pm >= LUNCH_SIDE_MIN_BLOCKS && W.length >= PT_MIN_BLOCKS);
+      if (total >= PT_MIN_BLOCKS && regularFits) continue;
+      const need = Math.min(total, W.length);
       const both = needsBothHalves(p, date);
       const people = staff
         .filter((x) => !isFullTime(x) && x.id !== driver?.id && (level(x.id, p.id) === 3 || (learners.includes(x) && level(x.id, p.id) === 2 && !staff.some((y) => level(y.id, p.id) === 3 && registeredFree(y, p.id)))))
@@ -967,8 +1050,8 @@ function scheduleOnce(input) {
       let placed = false;
       for (const x of people) {
         const avail = new Set(availableBlocks(x, date));
-        for (let i = 0; i + total <= W.length && !placed; i++) {
-          const run = W.slice(i, i + total);
+        for (let i = 0; i + need <= W.length && !placed; i++) {
+          const run = W.slice(i, i + need);
           const together = run.every((b, j) => j === 0 || b - run[j - 1] === BLOCK || (run[j - 1] + BLOCK === LUNCH_START && b === AFTERNOON_BLOCKS[0]));
           if (!together || (both && run.every((b) => isMorning(b) === isMorning(run[0]))) || !run.every((b) => avail.has(b))) continue;
           const snap = snapshotDay(date);
@@ -1444,7 +1527,7 @@ function scheduleOnce(input) {
   function fullTimeSwap(date) {
     if (date === saturday) return;
     const auto = (q) => q && q !== printer?.id && posById.get(q)?.included_in_auto_schedule !== false;
-    const flex = fullTimers.filter((f) => cell(date, f.id).size > 0 && !pinnedDay(date, f.id) && !(officePos && mains(f).includes(officePos.id)));
+    const flex = fullTimers.filter((f) => cell(date, f.id).size > 0 && !pinnedDay(date, f.id) && !officeOnly(f));
     const idleOf = (f) => availableBlocks(f, date).filter((b) => !cell(date, f.id).has(b));
     const ptBlocks = () => staff.filter((x) => !isFullTime(x)).reduce((n, x) => n + cell(date, x.id).size, 0);
     const state = () => ({ pt: ptBlocks(), idle: flex.reduce((n, f) => n + idleOf(f).length, 0), over: overCap(date), short: positions.reduce((n, p) => n + countedLeft(date, p), 0), gaps: leadGapBlocks(date).length, holes: tailHoles(date), pair: pairDeficit(date), frags: fragments(date).length, orphans: orphans(date), handoffs: positions.reduce((n, p) => n + handoffGaps(date, p.id), 0) });
@@ -1853,10 +1936,15 @@ function scheduleOnce(input) {
     return openDates.filter((d) => d !== date && grid.get(k2(d, s.id))?.size).length;
   }
 
+  // 人員設定可以單獨設每天最少、最多幾小時（2026-12-23 Cynthia：李睿懷一月拉滿，每天至少 7 小時）；沒設照 PT 3～6 小時
   function dayMaxBlocks(s) {
-    if (!extraOff.has(`${s.id}|shorten`)) return PT_MAX_BLOCKS;
+    const max = s.daily_max_hours ? Math.max(PT_MIN_BLOCKS, Math.round(Number(s.daily_max_hours) * 2)) : PT_MAX_BLOCKS;
+    if (!extraOff.has(`${s.id}|shorten`)) return Math.max(max, dayMinBlocks(s));
     const days = openDates.filter((d) => !onLeave(s, d) && availableBlocks(s, d).length > 0).length;
-    return Math.min(PT_MAX_BLOCKS, Math.max(PT_MIN_BLOCKS, Math.floor(weeklyMaxBlocks(s) / Math.max(1, days))));
+    return Math.min(max, Math.max(PT_MIN_BLOCKS, Math.floor(weeklyMaxBlocks(s) / Math.max(1, days))));
+  }
+  function dayMinBlocks(s) {
+    return s.daily_min_hours ? Math.max(PT_MIN_BLOCKS, Math.round(Number(s.daily_min_hours) * 2)) : PT_MIN_BLOCKS;
   }
 
   // 同一個排班順序裡，會做「上午或下午還沒人」崗位的人先排，不然別人先把出貨排滿，他就沒有工作可以搭配（2026-11-28 箱出貨）
@@ -1885,7 +1973,7 @@ function scheduleOnce(input) {
     let best = null;
     for (const blocks of windows) {
       // 每格都要有工作，班的長度就是格數：補到的邊已經最多、又比較短的班不可能贏，不用試
-      if (best && best.score[0] >= openHalves.size && blocks.length < best.score[1]) break;
+      if (best && best.score[1] >= openHalves.size && blocks.length < best.score[2]) break;
       if (fixedBlocks.some((b) => !blocks.includes(b)) || driverBlocks.some((b) => !blocks.includes(b))) continue;
       if (!lunchOk(blocks)) continue;
       const plan = simulate(s, date, blocks, isDriver);
@@ -1897,7 +1985,9 @@ function scheduleOnce(input) {
       // 先補沒人的格子，再越晚越好
       const lead = !leadAware || !isLead(s) ? 0 : plan.filter(([b, id]) => !fixed.has(b) && id === shippingPos?.id && leadGapBlocks(date).includes(b)).length;
       const tail = !tailAware ? 0 : plan.reduce((n, [b, id]) => n + (id !== tailPos.id ? 0 : b + (occ.get(date)?.get(k2(b, id)) > 0 ? 0 : 100000)), 0);
-      const score = [lead, halves, plan.length, tail, mainCount, pairs, -crowd, -blocks[0]];
+      // 有設每天最少時數的人，排得到那麼長的班優先（2026-12-23 李睿懷至少 7 小時）；排不到還是照一般 3 小時起排
+      const meetsMin = plan.length >= dayMinBlocks(s) ? 1 : 0;
+      const score = [meetsMin, lead, halves, plan.length, tail, mainCount, pairs, -crowd, -blocks[0]];
       const k = best ? score.findIndex((v, n) => v !== best.score[n]) : -1;
       if (!best || (k !== -1 && score[k] > best.score[k])) best = { plan, score };
     }
@@ -1958,7 +2048,8 @@ function scheduleOnce(input) {
         const gap = weekBlocks.get(hi.id) - weekBlocks.get(lo.id);
         if (hi === lo || rankOf(hi) !== rankOf(lo) || gap <= 0) continue;
         for (const date of openDates) {
-          if (date === saturday || !cell(date, hi.id).size || cell(date, lo.id).size || taskOn(hi, date) || pinnedDay(date, hi.id)) continue;
+          // 有設每天最少時數的人（例如李睿懷一月拉滿）不讓班
+          if (date === saturday || hi.daily_min_hours || !cell(date, hi.id).size || cell(date, lo.id).size || taskOn(hi, date) || pinnedDay(date, hi.id)) continue;
           if (lo.auto_schedule_weekdays === false || onLeave(lo, date) || workDays(lo, date) >= PT_MAX_DAYS) continue;
           const before = shortBlocks(date);
           const orphanBefore = orphans(date);
@@ -2109,7 +2200,7 @@ function scheduleOnce(input) {
         type: "pairing",
         date: d,
         positionId: shippingPos.id,
-        message: `${dayLabel(d)} 出貨 ${runs.map((r) => `${fmt(r.start)}-${fmt(r.end)}`).join("、")} 沒有正職或 B組的人帶（PT 時數不加，換不過來）：請手動調整`,
+        message: `${dayLabel(d)} 出貨 ${runs.map((r) => `${fmt(r.start)}-${fmt(r.end)}`).join("、")} 沒有${leadSet ? "出貨帶班" : "正職或 B組"}的人帶（PT 時數不加，換不過來）：請手動調整`,
       });
     }
   }

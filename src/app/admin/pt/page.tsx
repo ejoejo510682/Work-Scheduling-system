@@ -10,7 +10,7 @@ export default async function PtPage() {
     supabase
       .from("pt_staff")
       .select(
-        "id, name, is_active, employment_type, primary_group, gender, can_work_saturday, saturday_group, auto_schedule_weekdays, is_weekday_printer, shipping_support_position_id, skip_priority_shipping_support, schedule_order, main_position_ids, weekly_max_hours, learning_days_per_week, learning_hours",
+        "id, name, is_active, employment_type, primary_group, gender, can_work_saturday, saturday_group, auto_schedule_weekdays, is_weekday_printer, shipping_support_position_id, skip_priority_shipping_support, schedule_order, main_position_ids, weekly_max_hours, learning_days_per_week, learning_hours, shipping_lead, daily_min_hours, daily_max_hours, learn_position_id, learn_from, learn_to, learn_half",
       )
       .order("name"),
     supabase

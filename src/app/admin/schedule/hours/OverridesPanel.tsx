@@ -21,6 +21,15 @@ const dayLabel = (d: string) => {
   const [y, m, dd] = d.split("-").map(Number);
   return `${m}/${dd}（${WEEKDAYS[new Date(y, m - 1, dd).getDay()]}）`;
 };
+const addDay = (d: string, n: number) => {
+  const [y, m, dd] = d.split("-").map(Number);
+  const x = new Date(y, m - 1, dd + n);
+  return `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, "0")}-${String(x.getDate()).padStart(2, "0")}`;
+};
+const weekdayOf = (d: string) => {
+  const [y, m, dd] = d.split("-").map(Number);
+  return new Date(y, m - 1, dd).getDay();
+};
 // 午休不算
 const blocksOf = (start: string, end: string) => BLOCKS.filter((b) => b >= toMin(start) && b + 30 <= toMin(end));
 
@@ -34,6 +43,8 @@ export function OverridesPanel({ days, people, positions, overrides }: { days: s
   const [positionId, setPositionId] = useState("");
   const [start, setStart] = useState(510 + 30);
   const [end, setEnd] = useState(750);
+  // 重複到某天：每個週一到週五都加同樣的指定（2026-12-23 Cynthia：一月李睿懷每天 10:30-11:30 帶阿信做箱出貨）
+  const [until, setUntil] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const name = (id: string) => people.find((p) => p.id === id)?.name ?? "（已刪除）";
@@ -49,27 +60,49 @@ export function OverridesPanel({ days, people, positions, overrides }: { days: s
       setError("結束時間要晚於開始時間");
       return;
     }
-    const sameDay = overrides.filter((o) => o.date === date && o.pt_id === ptId);
-    const taken = new Set(sameDay.flatMap((o) => blocksOf(o.start_time, o.end_time)));
-    if (blocks.some((b) => taken.has(b))) {
-      setError(`${name(ptId)} 這天這段時間已經有臨時指定了`);
+    if (until && until < date) {
+      setError("重複到的日期要在開始日期之後");
+      return;
+    }
+    const dates: string[] = [];
+    for (let d = date; d <= (until || date); d = addDay(d, 1)) if (!until || (weekdayOf(d) >= 1 && weekdayOf(d) <= 5)) dates.push(d);
+    setBusy(true);
+    setError(null);
+    const supabase = createClient();
+    const { data: existing, error: readError } = await supabase
+      .from("hour_schedule_overrides")
+      .select("date, start_time, end_time")
+      .eq("pt_id", ptId)
+      .gte("date", dates[0])
+      .lte("date", dates[dates.length - 1]);
+    if (readError) {
+      setBusy(false);
+      setError(`新增失敗：${readError.message}`);
       return;
     }
     const person = people.find((p) => p.id === ptId);
-    if (person?.employment_type !== "正職" && (taken.size + blocks.length) / 2 > PT_MAX_HOURS) {
-      setError(`PT 一天最多 ${PT_MAX_HOURS} 小時，${name(ptId)} 這天加起來會是 ${(taken.size + blocks.length) / 2} 小時`);
+    const skipped: string[] = [];
+    const rows = dates.filter((d) => {
+      const taken = new Set((existing ?? []).filter((o) => o.date === d).flatMap((o) => blocksOf(o.start_time, o.end_time)));
+      const clash = blocks.some((b) => taken.has(b));
+      const tooLong = person?.employment_type !== "正職" && (taken.size + blocks.length) / 2 > PT_MAX_HOURS;
+      if (clash || tooLong) skipped.push(dayLabel(d));
+      return !clash && !tooLong;
+    });
+    if (rows.length === 0) {
+      setBusy(false);
+      setError(`${name(ptId)} 這段時間已經有臨時指定了，或 PT 一天會超過 ${PT_MAX_HOURS} 小時`);
       return;
     }
-    setBusy(true);
-    setError(null);
-    const { error } = await createClient()
+    const { error } = await supabase
       .from("hour_schedule_overrides")
-      .insert({ date, pt_id: ptId, position_id: positionId, start_time: hhmm(start), end_time: hhmm(end) });
+      .insert(rows.map((d) => ({ date: d, pt_id: ptId, position_id: positionId, start_time: hhmm(start), end_time: hhmm(end) })));
     setBusy(false);
     if (error) {
       setError(`新增失敗：${error.message}`);
       return;
     }
+    if (skipped.length) setError(`已新增 ${rows.length} 天；${skipped.join("、")} 這段時間已經有臨時指定了或會超過 ${PT_MAX_HOURS} 小時，沒有加`);
     router.refresh();
   }
 
@@ -85,12 +118,33 @@ export function OverridesPanel({ days, people, positions, overrides }: { days: s
     router.refresh();
   }
 
+  // 刪掉這天和之後同一人、同崗位、同時間的指定（「重複到」加的一次刪掉）
+  async function removeFollowing(o: Override) {
+    if (!confirm(`刪掉 ${dayLabel(o.date)} 起 ${name(o.pt_id)} 每天 ${fmt(toMin(o.start_time))}-${fmt(toMin(o.end_time))} 的${posName(o.position_id)}指定？`)) return;
+    setBusy(true);
+    setError(null);
+    const { error } = await createClient()
+      .from("hour_schedule_overrides")
+      .delete()
+      .eq("pt_id", o.pt_id)
+      .eq("position_id", o.position_id)
+      .eq("start_time", o.start_time)
+      .eq("end_time", o.end_time)
+      .gte("date", o.date);
+    setBusy(false);
+    if (error) {
+      setError(`刪除失敗：${error.message}`);
+      return;
+    }
+    router.refresh();
+  }
+
   return (
     <section className="mt-6 rounded border border-zinc-200 p-3 dark:border-zinc-800">
       <h2 className="font-bold text-zinc-900 dark:text-zinc-50">臨時指定</h2>
       <p className="mt-1 text-sm text-zinc-600 dark:text-zinc-400">
         有臨時狀況時（例如正職休假，要某人控出貨），在這裡指定某人某天幾點到幾點做什麼，試排會先放這段，其他人照規則排在旁邊。用完刪掉就回到自動排。
-        PT 一天最多 {PT_MAX_HOURS} 小時；跨午休的時間會自動扣掉午休。
+        PT 一天最多 {PT_MAX_HOURS} 小時；跨午休的時間會自動扣掉午休。填「重複到」會從選的日期到那天，每個週一到週五都加一筆（例如一月每天 10:30-11:30 李睿懷帶阿信做箱出貨）；「刪除這天起同樣的」會一次刪掉這天以後同一人、同崗位、同時間的指定。
       </p>
 
       {overrides.length > 0 && (
@@ -111,6 +165,13 @@ export function OverridesPanel({ days, people, positions, overrides }: { days: s
                   className="rounded border border-red-300 px-2 py-0.5 text-xs text-red-700 hover:bg-red-50 disabled:opacity-50 dark:border-red-800 dark:text-red-400 dark:hover:bg-red-950"
                 >
                   刪除
+                </button>
+                <button
+                  onClick={() => removeFollowing(o)}
+                  disabled={busy}
+                  className="rounded border border-red-300 px-2 py-0.5 text-xs text-red-700 hover:bg-red-50 disabled:opacity-50 dark:border-red-800 dark:text-red-400 dark:hover:bg-red-950"
+                >
+                  刪除這天起同樣的
                 </button>
               </li>
             );
@@ -158,6 +219,10 @@ export function OverridesPanel({ days, people, positions, overrides }: { days: s
             </option>
           ))}
         </select>
+        <label className="flex items-center gap-1 text-sm">
+          重複到
+          <input type="date" value={until} min={date} onChange={(e) => setUntil(e.target.value)} aria-label="重複到" className={inputClass} />
+        </label>
         <button
           onClick={add}
           disabled={busy}
