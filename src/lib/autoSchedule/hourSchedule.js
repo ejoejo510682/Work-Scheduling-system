@@ -501,17 +501,34 @@ function scheduleOnce(input) {
       const shipWin = shippingPos ? win(shippingPos.id, date) || new Set() : new Set();
       // 學習時段出貨要有別的帶班的人：那幾格別的帶班的人都沒空、或被臨時指定去做別的，就留在出貨不學（2026-12-23 Cynthia：
       // 內勤上午事情多、上午學；黃盈珊休假、李睿懷 10:30-11:30、13:30-14:00 被指定箱出貨的日子，王瀞玉上午帶出貨、下午 14:00 起學）
-      const covered = (b) =>
+      const works = (x) => (isFullTime(x) ? fullTimeWorks(x, date) : x.auto_schedule_weekdays !== false);
+      // 無包裝每一格都要有人：學習的人以外，要有別的會做的人（不算出貨帶班的人）有空、沒被指定做別的，不然留下來做
+      // （2026-12-24 Cynthia：12/31 會做無包裝的只剩王瀞玉、李睿懷，王瀞玉去學、李睿懷帶出貨，無包裝整天沒人）
+      const tailWin = tailPos && cap.get(k2(date, tailPos.id)) > 0 ? win(tailPos.id, date) || new Set() : new Set();
+      const tailOk = (b) =>
+        !tailWin.has(b) ||
+        staff.some(
+          (x) =>
+            x.id !== s.id &&
+            !(leadSet && isLead(x)) &&
+            !officeOnly(x) &&
+            level(x.id, tailPos.id) >= 2 &&
+            works(x) &&
+            availableBlocks(x, date).includes(b) &&
+            (!cell(date, x.id).has(b) || cell(date, x.id).get(b) === tailPos.id),
+        );
+      const leadOk = (b) =>
         !leadSet ||
         !shipWin.has(b) ||
         staff.some(
           (x) =>
             x.id !== s.id &&
             isLead(x) &&
-            (isFullTime(x) ? fullTimeWorks(x, date) : x.auto_schedule_weekdays !== false) &&
+            works(x) &&
             availableBlocks(x, date).includes(b) &&
             (!cell(date, x.id).has(b) || cell(date, x.id).get(b) === shippingPos.id),
         );
+      const covered = (b) => tailOk(b) && leadOk(b);
       const printWin = printer && level(s.id, printer.id) >= 2 ? win(printer.id, date) || new Set() : new Set();
       // 那半天能學的格子：連續、都有別人帶出貨的最長一段
       const blocksOf = (m) => {
@@ -1283,6 +1300,24 @@ function scheduleOnce(input) {
       if (before.gaps === 0) return;
       let best = null;
       const gapSet = new Set(leadGapBlocks(date));
+      // ⓪ 帶班的人班挪一下：頭或尾的出貨讓出來，改做沒人帶、他有空的時段，出貨時數不變
+      // （2026-12-24 Cynthia：12/31 李睿懷 9:00 來、17:00 做滿 7.5 小時下班，17:00-17:30 出貨沒人帶；改 9:30 來做到 17:30）
+      for (const l of staff.filter(isLead)) {
+        const free = [...gapSet].filter((b) => !cell(date, l.id).has(b) && availableBlocks(l, date).includes(b)).sort((x, y) => x - y);
+        if (!free.length) continue;
+        const own = [...cell(date, l.id)].filter(([b, id]) => id === shippingPos.id && !isPinned(date, l.id, b) && !gapSet.has(b)).map(([b]) => b).sort((x, y) => x - y);
+        for (const take of [own.slice(0, free.length), own.slice(-free.length)]) {
+          if (take.length !== free.length) continue;
+          const snap = snapshotDay(date);
+          for (const b of take) unassign(l, date, b);
+          let ok = true;
+          for (const b of free) if ((ok = ok && canDo(l, shippingPos.id, date, b, { ignoreRemaining: true }))) assign(l, date, b, shippingPos.id);
+          const after = ok && seqOk(l) ? state() : null;
+          // 有人帶比兩人搭配重要：挪過去後一開始那段只剩一個人可以（挪幾格就最多多幾格）
+          if (after && okVs({ ...after, pair: Math.max(before.pair, after.pair - take.length) }, before, best?.after)) best = { after, snap: snapshotDay(date) };
+          restoreDay(date, snap);
+        }
+      }
       // ① 對調：N 在沒人帶的時段做出貨，L（帶班的人）同時段做別的
       for (const n of staff.filter((x) => !isLead(x))) {
         const mine = [...cell(date, n.id)].filter(([b, id]) => id === shippingPos.id && gapSet.has(b) && !isPinned(date, n.id, b)).map(([b]) => b).sort((a, b) => a - b);
@@ -1693,6 +1728,17 @@ function scheduleOnce(input) {
         }
       }
       // 沒人的格子：那時候在做別的崗位的人，把包含這格的一段換成做無包裝（例如 12/15 葉翠茹 14:30 出貨改做無包裝）
+      const idlePts = () =>
+        staff.filter(
+          (z) =>
+            !isFullTime(z) &&
+            z.id !== driver?.id &&
+            !learners.includes(z) &&
+            z.auto_schedule_weekdays !== false &&
+            cell(date, z.id).size === 0 &&
+            !taskOn(z, date) &&
+            availableBlocks(z, date).length > 0,
+        );
       for (const h of W.filter((b) => !(occ.get(date)?.get(k2(b, tailPos.id)) > 0))) {
         for (const x of staff) {
           const q = cell(date, x.id).get(h);
@@ -1710,17 +1756,29 @@ function scheduleOnce(input) {
                 unassign(x, date, b);
                 if ((ok = ok && canDo(x, tailPos.id, date, b))) assign(x, date, b, tailPos.id);
               }
-              const after = ok && seqOk(x) ? state() : null;
-              if (
+              const accept = (after) =>
                 after &&
                 better(after, best?.after ?? before) &&
                 shortOk(after) &&
                 after.pair <= before.pair &&
                 after.frags <= before.frags &&
                 after.orphans <= before.orphans &&
-                after.handoffs <= before.handoffs
-              ) {
-                best = { after, snap: snapshotDay(date) };
+                after.handoffs <= before.handoffs;
+              const after = ok && seqOk(x) ? state() : null;
+              if (accept(after)) best = { after, snap: snapshotDay(date) };
+              // 換過去後原本的崗位少人，可以多排一位那天還沒排的 PT 補（無包裝一定要有人，2026-12-24 Cynthia：
+              // 12/31 王瀞玉 14:30-16:00 出貨沒人接，無包裝只做 16:00 以後；李玄鳳那天有空沒排）
+              if (ok && seqOk(x) && !accept(after)) {
+                for (const z of idlePts()) {
+                  const mid = snapshotDay(date);
+                  const shift = bestShift(z, date, Math.min(dayMaxBlocks(z), weeklyMaxBlocks(z) - weekBlocks.get(z.id)), false);
+                  if (shift) {
+                    for (const [b, posId] of shift) assign(z, date, b, posId);
+                    const after2 = state();
+                    if (accept(after2)) best = { after: after2, snap: snapshotDay(date) };
+                  }
+                  restoreDay(date, mid);
+                }
               }
               restoreDay(date, snap);
             }
@@ -2141,6 +2199,15 @@ function scheduleOnce(input) {
           message: `${dayLabel(d)} ${p.name} 還差 ${left / 2} 小時（上限 ${total / 2} 小時，排了 ${(total - left) / 2} 小時）`,
         });
       }
+    }
+  }
+  // 崗位優先順序：出貨、無包裝 → 正職學新崗位 → 一倉；一倉平日一週最多一天沒排（出貨優先日或真的排不到人），兩天以上提醒
+  // （2026-12-24 Cynthia）
+  const inboundPos = positions.find((p) => p.name === "一倉進退貨處理");
+  if (inboundPos) {
+    const missed = openDates.filter((d) => !saturdayDates.has(d) && (cap.get(k2(d, inboundPos.id)) || 0) > 0 && (remaining.get(k2(d, inboundPos.id)) || 0) >= cap.get(k2(d, inboundPos.id)));
+    if (missed.length > 1) {
+      warnings.push({ type: "shortage", date: missed[0], positionId: inboundPos.id, message: `本週平日一倉進退貨處理有 ${missed.length} 天沒排到人（${missed.map(dayLabel).join("、")}），一週最多只能少一天，請手動調整` });
     }
   }
   // 人數不夠的時段（連在一起的併成一段），順便算要每段都夠人，這個崗位那天時數至少要設多少
