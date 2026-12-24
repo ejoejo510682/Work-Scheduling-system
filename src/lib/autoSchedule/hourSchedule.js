@@ -413,7 +413,12 @@ function scheduleOnce(input) {
       const manual = (input.dayOffs || []).find((x) => x.pt_id === saturdayFullTime.id && x.date !== saturday && openDates.includes(x.date) && !onLeave(saturdayFullTime, x.date))?.date;
       // 另一位會出貨的正職那天也休假的話，出貨會沒有正職帶，先不選那天（2026-12-13 Cynthia：12/31 王瀞玉補休、黃盈珊休假）
       const leadLeft = (d) => fullTimers.some((x) => x.id !== saturdayFullTime.id && shippingPos && level(x.id, shippingPos.id) >= 3 && !onLeave(x, d) && !mains(x).every((id) => fullTimeOnly.has(id)));
-      const off = manual ?? [...weekdays].sort((a, b) => Number(leadLeft(b)) - Number(leadLeft(a)) || total(a) - total(b) || (a < b ? 1 : -1))[0];
+      // 這週平日有放假（連假）就不補休，除非試排頁手動指定（2026-12-24 Cynthia：12/28 那週 1/1 放假，王瀞玉 1/2 上班不用補休）
+      const holiday = weekDates.slice(0, 5).find((d) => isHolidayDate(d, input.specialDates));
+      if (!manual && holiday) {
+        warnings.push({ type: "day_off", date: saturday, ptId: saturdayFullTime.id, message: `正職 ${saturdayFullTime.name} 輪到週六，這週 ${dayLabel(holiday)} 放假，不補休` });
+      }
+      const off = !manual && holiday ? null : manual ?? [...weekdays].sort((a, b) => Number(leadLeft(b)) - Number(leadLeft(a)) || total(a) - total(b) || (a < b ? 1 : -1))[0];
       if (off) {
         fullTimeDayOff.set(saturdayFullTime.id, off);
         warnings.push({ type: "day_off", date: off, ptId: saturdayFullTime.id, message: `正職 ${saturdayFullTime.name} 輪到週六，${manual ? "照指定" : "系統"}安排 ${dayLabel(off)} 補休` });
@@ -489,9 +494,9 @@ function scheduleOnce(input) {
   const isPinned = (date, ptId, b) => pins.has(`${date}|${ptId}|${b}`);
   const pinnedDay = (date, ptId) => pinnedPositions.has(k2(date, ptId));
 
-  // ── 1c. 正職學新崗位（2026-12-23 Cynthia：許庭瑄 3 月離職，王瀞玉一月學內勤）：設定期間每個平日排半天學習，上午優先
+  // ── 1c. 正職學新崗位（2026-12-23 Cynthia：許庭瑄 3 月離職，王瀞玉一月學內勤）：設定期間每個平日排半天學習，只排選的那半天
   // （8:30 印訂單照常自己印；出貨優先日不學），跟臨時指定一樣先放、之後不動；學習時數另外加在崗位上限上面，原本做的人照做。
-  // 那半天出貨沒有別的帶班的人（有勾「出貨帶班」的人都休假）就改另一半天；兩邊都沒有就那天不學、提醒
+  // 那半天出貨沒有別的帶班的人（或無包裝沒人接）就那天不學、提醒
   for (const s of staff.filter((x) => isFullTime(x) && x.learn_position_id && posById.has(x.learn_position_id))) {
     const p = posById.get(s.learn_position_id);
     for (const date of openDates) {
@@ -541,18 +546,17 @@ function scheduleOnce(input) {
         }
         return { all, best };
       };
-      const order = s.learn_half === "下午" ? [false, true] : [true, false];
-      const opts = order.map((m) => ({ m, ...blocksOf(m) }));
-      // 選的那半天都有人帶就學那半天，不然挑能學比較久的半天，至少 2 小時
-      const pick = opts[0].all.length && opts[0].best.length === opts[0].all.length ? opts[0] : [...opts].sort((a, b) => b.best.length - a.best.length)[0];
-      const half = pick.best.length >= 4 ? pick.m : undefined;
-      if (half === undefined) {
-        warnings.push({ type: "override", date, ptId: s.id, message: `${dayLabel(date)} ${s.name} 上午、下午都沒有別的出貨帶班的人，這天不排學${p.name}，整天照常排` });
+      // 只在選的那半天學，那半天有人帶的最長一段不到 2 小時就那天不學、整天照常排（2026-12-24 Cynthia：內勤上午事情多，
+      // 不能排上午就不要排學習；原本會改下午學）
+      const halfName = s.learn_half === "下午" ? "下午" : "上午";
+      const pick = blocksOf(halfName === "上午");
+      if (pick.best.length < 4) {
+        warnings.push({ type: "override", date, ptId: s.id, message: `${dayLabel(date)} ${s.name} ${halfName}出貨沒有別的帶班的人（或無包裝沒人接），這天不排學${p.name}，整天照常排` });
         continue;
       }
-      if (half !== order[0] || pick.best.length < pick.all.length) {
+      if (pick.best.length < pick.all.length) {
         const r = pick.best;
-        warnings.push({ type: "override", date, ptId: s.id, message: `${dayLabel(date)} ${s.name} ${order[0] ? "上午" : "下午"}出貨沒有別的帶班的人，學${p.name}改成 ${fmt(r[0])}-${fmt(r[r.length - 1] + BLOCK)}` });
+        warnings.push({ type: "override", date, ptId: s.id, message: `${dayLabel(date)} ${s.name} ${halfName}有一段出貨沒有別的帶班的人，學${p.name}只排 ${fmt(r[0])}-${fmt(r[r.length - 1] + BLOCK)}` });
       }
       const blocks = pick.best;
       for (const b of blocks) {
