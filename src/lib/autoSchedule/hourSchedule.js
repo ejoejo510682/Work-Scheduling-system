@@ -436,6 +436,28 @@ function scheduleOnce(input) {
     return true;
   };
 
+  // ── 1b. 臨時指定：指定某人某天某段時間做某個崗位，先放進去、之後的調整都不動，其他人照規則排在旁邊；本週任務也排在旁邊（2026-12-26 Cynthia：李信賢 10:00 先做批發、11:30 接箱出貨）
+  // （2026-12-04 Cynthia：12/8 小玉休假，讓預備轉正的人控出貨）。登記沒空的時間照樣排、提醒一下
+  const pins = new Set(); // `${date}|${ptId}|${block}`
+  const pinnedPositions = new Map(); // k2(date, ptId) -> Set(posId)
+  for (const o of input.overrides || []) {
+    const s = staffById.get(o.pt_id);
+    const p = posById.get(o.position_id);
+    if (!s || !p || !openDates.includes(o.date)) continue;
+    const registered = new Set(registeredBlocks(s, o.date));
+    const blocks = ALL_BLOCKS.filter((b) => b >= toMin(o.start_time) && b + BLOCK <= toMin(o.end_time) && !cell(o.date, s.id).has(b));
+    for (const b of blocks) {
+      assign(s, o.date, b, p.id);
+      pins.add(`${o.date}|${s.id}|${b}`);
+    }
+    const k = k2(o.date, s.id);
+    pinnedPositions.set(k, new Set([...(pinnedPositions.get(k) || []), p.id]));
+    const off = blocks.filter((b) => !registered.has(b));
+    if (off.length) warnings.push({ type: "override", date: o.date, ptId: s.id, message: `${dayLabel(o.date)} ${s.name} 臨時指定做${p.name}，其中 ${off.length / 2} 小時是他登記沒空的時間，照樣排` });
+  }
+  const isPinned = (date, ptId, b) => pins.has(`${date}|${ptId}|${b}`);
+  const pinnedDay = (date, ptId) => pinnedPositions.has(k2(date, ptId));
+
   // ── 1. 本週任務：指定的人照登記的時段先放進任務崗位（新版還是用舊時段登記，對到新版時間）
   const taskPosByOldName = new Map(positions.filter((p) => p.included_in_auto_schedule === false).map((p) => [p.name, p]));
   // 一筆任務總共做崗位設的時數（處理批發訂單一筆 3 小時），登記幾個人就平分；崗位那天沒設時數就做滿整個時段。
@@ -471,28 +493,6 @@ function scheduleOnce(input) {
       warnings.push({ type: "task", date: req.date, message: `${dayLabel(req.date)} ${req.slot}「${pos.name}」登記的人都不是三級，沒有人主導，請確認` });
     }
   }
-
-  // ── 1b. 臨時指定：指定某人某天某段時間做某個崗位，先放進去、之後的調整都不動，其他人照規則排在旁邊
-  // （2026-12-04 Cynthia：12/8 小玉休假，讓預備轉正的人控出貨）。登記沒空的時間照樣排、提醒一下
-  const pins = new Set(); // `${date}|${ptId}|${block}`
-  const pinnedPositions = new Map(); // k2(date, ptId) -> Set(posId)
-  for (const o of input.overrides || []) {
-    const s = staffById.get(o.pt_id);
-    const p = posById.get(o.position_id);
-    if (!s || !p || !openDates.includes(o.date)) continue;
-    const registered = new Set(registeredBlocks(s, o.date));
-    const blocks = ALL_BLOCKS.filter((b) => b >= toMin(o.start_time) && b + BLOCK <= toMin(o.end_time) && !cell(o.date, s.id).has(b));
-    for (const b of blocks) {
-      assign(s, o.date, b, p.id);
-      pins.add(`${o.date}|${s.id}|${b}`);
-    }
-    const k = k2(o.date, s.id);
-    pinnedPositions.set(k, new Set([...(pinnedPositions.get(k) || []), p.id]));
-    const off = blocks.filter((b) => !registered.has(b));
-    if (off.length) warnings.push({ type: "override", date: o.date, ptId: s.id, message: `${dayLabel(o.date)} ${s.name} 臨時指定做${p.name}，其中 ${off.length / 2} 小時是他登記沒空的時間，照樣排` });
-  }
-  const isPinned = (date, ptId, b) => pins.has(`${date}|${ptId}|${b}`);
-  const pinnedDay = (date, ptId) => pinnedPositions.has(k2(date, ptId));
 
   // ── 1c. 正職學新崗位（2026-12-23 Cynthia：許庭瑄 3 月離職，王瀞玉一月學內勤）：設定期間每個平日排半天學習，只排選的那半天
   // （8:30 印訂單照常自己印；出貨優先日不學），跟臨時指定一樣先放、之後不動；學習時數另外加在崗位上限上面，原本做的人照做。
