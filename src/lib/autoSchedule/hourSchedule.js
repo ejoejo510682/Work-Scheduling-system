@@ -483,11 +483,22 @@ function scheduleOnce(input) {
     }
     const people = (req.pt_ids || []).filter((id) => staffById.has(id) && !isLearner(id));
     const total = taskTotal(req, pos, times);
+    let left = 0;
     people.forEach((id, i) => {
       const s = staffById.get(id);
       const share = Math.floor(total / people.length) + (i < total % people.length ? 1 : 0);
-      for (const b of taskPlan(s, req, pos, times, share)) assign(s, req.date, b, pos.id);
+      const plan = taskPlan(s, req, pos, times, share);
+      for (const b of plan) assign(s, req.date, b, pos.id);
+      left += share - plan.length;
     });
+    // 有人那段時間沒空做不完，由其他登記的人接著做完（2026-12-26 Cynthia：12/30 李信賢只上午、11:30 接箱出貨，批發要湊滿 6 小時）
+    for (const id of people) {
+      if (left <= 0) break;
+      const s = staffById.get(id);
+      const plan = taskPlan(s, req, pos, times, left);
+      for (const b of plan) assign(s, req.date, b, pos.id);
+      left -= plan.length;
+    }
     // 一人主導、一人輔助，主導的要三級（2026-12-18 Cynthia 選 A）；系統補人時已經先挑三級，登記的人都不是三級才提醒
     if (people.length && !people.some((id) => level(id, pos.id) === 3)) {
       warnings.push({ type: "task", date: req.date, message: `${dayLabel(req.date)} ${req.slot}「${pos.name}」登記的人都不是三級，沒有人主導，請確認` });
